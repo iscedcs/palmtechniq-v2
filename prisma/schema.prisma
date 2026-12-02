@@ -1496,6 +1496,14 @@ model ProfessionalProgram {
   firstInstall   Float // 70% of installTotal
   secondInstall  Float // 30% of installTotal
   isActive       Boolean         @default(true)
+  /// False for a program an admin created to serve a single request, such as
+  /// Desktop Publishing. It never reaches the public catalogue: the listing,
+  /// the enroll form and the sitemap all read data/programs.ts, so an unlisted
+  /// program is reachable only through an admin payment link.
+  isListed       Boolean         @default(true)
+  /// The admin who created a request-only program. Null for catalogue
+  /// programs, whose rows are materialised from data/programs.ts.
+  createdById    String?
   careerOutcomes String[] // Array of career outcomes
   curriculum     String[] // Key topics covered
   createdAt      DateTime        @default(now())

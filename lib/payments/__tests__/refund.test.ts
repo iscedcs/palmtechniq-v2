@@ -5,6 +5,8 @@ import {
   assessRefund,
   computeRefundDeadline,
   isWithinRefundWindow,
+  refundedFraction,
+  retainedAfterRefund,
 } from "../refund";
 
 const PAID = new Date("2026-11-09T12:00:00.000Z");
@@ -249,5 +251,37 @@ describe("mentorship", () => {
     });
     expect(under.ok).toBe(true);
     if (under.ok) expect(under.amount).toBe(30_000);
+  });
+});
+
+describe("what a partial refund leaves behind", () => {
+  it("returns the fraction of the sale that is going back", () => {
+    // The pro-rated package above: ₦36,900 of ₦61,500.
+    expect(refundedFraction(36_900, 61_500)).toBeCloseTo(0.6, 10);
+    expect(refundedFraction(61_500, 61_500)).toBe(1);
+    expect(refundedFraction(0, 61_500)).toBe(0);
+  });
+
+  it("never reports more than the whole sale, whatever it is handed", () => {
+    // A fraction above 1 would cancel an earning the mentor had earned and
+    // ask them to pay back more than was released to them.
+    expect(refundedFraction(90_000, 61_500)).toBe(1);
+    expect(refundedFraction(-5, 61_500)).toBe(0);
+    expect(refundedFraction(1_000, 0)).toBe(1);
+  });
+
+  it("keeps the mentor's share of the sessions they delivered", () => {
+    // 5 sessions, 2 delivered, so 60% goes back and the mentor keeps 40% of
+    // their accrual. On a ₦43,050 earning that is ₦17,220.
+    const fraction = refundedFraction(36_900, 61_500);
+    expect(retainedAfterRefund(43_050, fraction)).toBe(17_220);
+  });
+
+  it("leaves nothing of the earning when the whole sale goes back", () => {
+    expect(retainedAfterRefund(43_050, 1)).toBe(0);
+  });
+
+  it("leaves the earning whole when nothing goes back", () => {
+    expect(retainedAfterRefund(43_050, 0)).toBe(43_050);
   });
 });
