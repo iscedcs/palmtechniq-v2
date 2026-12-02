@@ -4,7 +4,7 @@ import { paystackInitialize, paystackVerify } from "@/lib/payments/paystack-api"
 import { accrueProgramEarning } from "@/actions/program-earnings";
 import { provisionUserAccount } from "@/lib/program-enrollment/provision-user-account";
 import { allocateAmountWholeNaira } from "@/lib/payments/revenue";
-import { getProgramBySlug } from "@/data/programs";
+import type { ResolvedProgram } from "@/lib/programs/resolve";
 import {
   parseCohortValue,
   formatCohortName,
@@ -21,6 +21,12 @@ import { SITE_URL } from "@/lib/site";
 
 /**
  * Admin payment links for negotiated multi-program deals.
+ *
+ * A program on a link is not always a catalogue program. An admin can create a
+ * request-only one (Desktop Publishing, say) so a link can be issued for a
+ * subject the published catalogue does not carry, which is why both functions
+ * here take resolved definitions from the caller instead of looking slugs up
+ * in `data/programs.ts` themselves. See lib/programs/resolve.ts.
  *
  * One link = one quoted price for one or more ProfessionalPrograms, paid in a
  * single Paystack charge from /pay/<token>. Settlement reuses the standard
@@ -53,6 +59,8 @@ export type PaymentLinkAllocationItem = {
 export function buildPaymentLinkAllocation(
   items: { programSlug: string; cohortValue: string }[],
   amount: number,
+  /** Resolved by the caller, so request-only programs are allowed here too. */
+  programs: Map<string, ResolvedProgram>,
 ):
   | { ok: true; listSum: number; allocations: PaymentLinkAllocationItem[] }
   | { ok: false; error: string } {
@@ -61,12 +69,12 @@ export function buildPaymentLinkAllocation(
   }
 
   const resolved: {
-    def: NonNullable<ReturnType<typeof getProgramBySlug>>;
+    def: ResolvedProgram;
     item: { programSlug: string; cohortValue: string };
   }[] = [];
 
   for (const item of items) {
-    const def = getProgramBySlug(item.programSlug);
+    const def = programs.get(item.programSlug);
     if (!def) {
       return { ok: false, error: `Unknown program: ${item.programSlug}` };
     }
@@ -119,12 +127,13 @@ export function buildPaymentLinkAllocation(
  */
 export async function ensureProgramsAndCohorts(
   items: { programSlug: string; cohortValue: string }[],
+  programs: Map<string, ResolvedProgram>,
 ) {
   const available = getAvailableCohorts();
   const out: { programId: string; cohortId: string }[] = [];
 
   for (const item of items) {
-    const def = getProgramBySlug(item.programSlug);
+    const def = programs.get(item.programSlug);
     if (!def) throw new Error(`Unknown program: ${item.programSlug}`);
     const cohortParts = parseCohortValue(item.cohortValue);
     const cohortOption = available.find((c) => c.value === item.cohortValue);
@@ -132,26 +141,36 @@ export async function ensureProgramsAndCohorts(
       throw new Error("Selected cohort is no longer available");
     }
 
-    const program = await db.professionalProgram.upsert({
-      where: { slug: def.slug },
-      update: {
-        fullPrice: def.fullPrice,
-        installTotal: def.installTotal,
-        firstInstall: def.firstInstall,
-        secondInstall: def.secondInstall,
-      },
-      create: {
-        name: def.name,
-        slug: def.slug,
-        duration: def.duration,
-        fullPrice: def.fullPrice,
-        installTotal: def.installTotal,
-        firstInstall: def.firstInstall,
-        secondInstall: def.secondInstall,
-        careerOutcomes: def.careerOutcomes,
-        curriculum: def.curriculum,
-      },
-    });
+    // A catalogue program's row is a materialisation of the file, so its
+    // prices are refreshed from the file every time. A request-only program
+    // has no file entry: its row IS the definition, and writing the resolved
+    // values back would be the row re-pricing itself from itself.
+    const program = def.isCustom
+      ? await db.professionalProgram.findUniqueOrThrow({
+          where: { slug: def.slug },
+          select: { id: true },
+        })
+      : await db.professionalProgram.upsert({
+          where: { slug: def.slug },
+          update: {
+            fullPrice: def.fullPrice,
+            installTotal: def.installTotal,
+            firstInstall: def.firstInstall,
+            secondInstall: def.secondInstall,
+          },
+          create: {
+            name: def.name,
+            slug: def.slug,
+            duration: def.duration,
+            fullPrice: def.fullPrice,
+            installTotal: def.installTotal,
+            firstInstall: def.firstInstall,
+            secondInstall: def.secondInstall,
+            careerOutcomes: def.careerOutcomes,
+            curriculum: def.curriculum,
+          },
+          select: { id: true },
+        });
 
     const cohort = await db.programCohort.upsert({
       where: {

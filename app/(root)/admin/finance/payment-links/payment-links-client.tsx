@@ -12,6 +12,7 @@ import {
   Plus,
   RotateCcw,
   Trash2,
+  Wand2,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -24,22 +25,50 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { formatToNaira } from "@/lib/utils";
 import {
   createProgramPaymentLink,
   cancelProgramPaymentLink,
 } from "@/actions/program-payment-links";
+import {
+  createRequestProgram,
+  retireRequestProgram,
+} from "@/actions/admin-programs";
+import {
+  DURATION_LABELS,
+  deriveProgramPricing,
+} from "@/lib/programs/custom-program";
+import type { ProgramDurationKey } from "@/data/programs";
 
 type ProgramOption = {
   slug: string;
   name: string;
   durationLabel: string;
   fullPrice: number;
+  /** Created by an admin for a single request; not in the public catalogue. */
+  isCustom: boolean;
 };
+
+const DURATION_ORDER: ProgramDurationKey[] = [
+  "ONE_MONTH",
+  "THREE_MONTHS",
+  "SIX_MONTHS",
+  "ONE_YEAR",
+];
 
 type CohortOption = { value: string; label: string; startDate: string };
 
@@ -119,8 +148,21 @@ export default function PaymentLinksClient({
   const [expiresAt, setExpiresAt] = useState(defaultExpiry());
   const [items, setItems] = useState<FormItem[]>([{ ...EMPTY_ITEM }]);
 
+  // Programs created from the dialog below, held locally so the picker offers
+  // them at once instead of waiting on a refresh to bring new props down.
+  const [newPrograms, setNewPrograms] = useState<ProgramOption[]>([]);
+  const [createProgramFor, setCreateProgramFor] = useState<number | null>(null);
+  const [retiredSlugs, setRetiredSlugs] = useState<string[]>([]);
+
+  const allPrograms = [
+    ...programs,
+    ...newPrograms.filter((p) => !programs.some((known) => known.slug === p.slug)),
+  ].filter((p) => !retiredSlugs.includes(p.slug));
+  const catalogueOptions = allPrograms.filter((p) => !p.isCustom);
+  const requestOptions = allPrograms.filter((p) => p.isCustom);
+
   const selectedListSum = items.reduce((sum, item) => {
-    const program = programs.find((p) => p.slug === item.programSlug);
+    const program = allPrograms.find((p) => p.slug === item.programSlug);
     return sum + (program?.fullPrice ?? 0);
   }, 0);
 
@@ -202,6 +244,29 @@ export default function PaymentLinksClient({
       }
       resetForm();
       setShowForm(false);
+      router.refresh();
+    });
+  };
+
+  const handleRetireProgram = (slug: string) => {
+    startTransition(async () => {
+      const result = await retireRequestProgram(slug);
+      if (!result.ok) {
+        toast.error(result.error ?? "Could not retire the program");
+        return;
+      }
+      // Dropped from the picker here as well as in the database, and any row
+      // still holding it is cleared, so a retired program cannot be submitted.
+      setRetiredSlugs((prev) => [...prev, slug]);
+      setItems((prev) =>
+        prev.map((item) =>
+          item.programSlug === slug ? { ...item, programSlug: "" } : item,
+        ),
+      );
+      toast.success(`${result.name} retired`, {
+        description:
+          "It is off the picker. Enrollments and certificates already issued for it are untouched.",
+      });
       router.refresh();
     });
   };
@@ -373,16 +438,42 @@ export default function PaymentLinksClient({
                         <SelectValue placeholder="Select program" />
                       </SelectTrigger>
                       <SelectContent>
-                        {programs.map((program) => (
-                          <SelectItem
-                            key={program.slug}
-                            value={program.slug}>
-                            {program.name} · {program.durationLabel} ·{" "}
-                            {formatToNaira(program.fullPrice)}
-                          </SelectItem>
-                        ))}
+                        <SelectGroup>
+                          <SelectLabel className="text-gray-400">
+                            Catalogue
+                          </SelectLabel>
+                          {catalogueOptions.map((program) => (
+                            <SelectItem
+                              key={program.slug}
+                              value={program.slug}>
+                              {program.name} · {program.durationLabel} ·{" "}
+                              {formatToNaira(program.fullPrice)}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                        {requestOptions.length > 0 && (
+                          <SelectGroup>
+                            <SelectLabel className="text-gray-400">
+                              Created on request
+                            </SelectLabel>
+                            {requestOptions.map((program) => (
+                              <SelectItem
+                                key={program.slug}
+                                value={program.slug}>
+                                {program.name} · {program.durationLabel} ·{" "}
+                                {formatToNaira(program.fullPrice)}
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
+                        )}
                       </SelectContent>
                     </Select>
+                    <button
+                      type="button"
+                      onClick={() => setCreateProgramFor(index)}
+                      className="text-left text-[11px] text-gray-400 underline-offset-2 hover:text-white hover:underline">
+                      Not in the list? Create it
+                    </button>
                   </div>
                   <div className="space-y-2">
                     {index === 0 && (
@@ -418,6 +509,36 @@ export default function PaymentLinksClient({
                   </Button>
                 </div>
               ))}
+
+              {requestOptions.length > 0 && (
+                <div className="rounded-lg border border-white/10 bg-black/20 p-3 space-y-2">
+                  <p className="text-gray-400 text-[11px] uppercase tracking-wide">
+                    Created on request
+                  </p>
+                  {requestOptions.map((program) => (
+                    <div
+                      key={program.slug}
+                      className="flex items-center justify-between gap-3 text-xs text-gray-300">
+                      <span className="min-w-0 truncate">
+                        {program.name} · {program.durationLabel} ·{" "}
+                        {formatToNaira(program.fullPrice)}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={pending}
+                        onClick={() => handleRetireProgram(program.slug)}
+                        className="shrink-0 text-gray-500 underline-offset-2 hover:text-red-400 hover:underline disabled:opacity-50">
+                        Retire
+                      </button>
+                    </div>
+                  ))}
+                  <p className="text-gray-600 text-[11px]">
+                    These are not on the public programs page. Retiring one
+                    takes it off this picker and leaves every enrollment,
+                    certificate and payment already made against it alone.
+                  </p>
+                </div>
+              )}
             </div>
 
             <div className="space-y-2">
@@ -574,6 +695,247 @@ export default function PaymentLinksClient({
         Settled links appear under Finance → Programs for the cohort earnings
         release.
       </p>
+
+      <CreateProgramDialog
+        open={createProgramFor !== null}
+        onClose={() => setCreateProgramFor(null)}
+        onCreated={(program) => {
+          setNewPrograms((prev) => [...prev, program]);
+          if (createProgramFor !== null) {
+            updateItem(createProgramFor, { programSlug: program.slug });
+          }
+          setCreateProgramFor(null);
+          router.refresh();
+        }}
+      />
     </div>
+  );
+}
+
+/**
+ * Create a program the catalogue does not carry.
+ *
+ * For subjects sold on request, such as Desktop Publishing: the student is
+ * ready to pay and there is nothing to select. The program created here is
+ * real everywhere it matters (enrollment, installments, the instructor's
+ * share, certificates) but never appears on the public programs page, so this
+ * cannot put a price in front of the whole internet by accident.
+ *
+ * The price asked for is the LIST price, which the instructor's share is
+ * worked out from. What this one student pays is the negotiated amount on the
+ * link itself, and the two are deliberately separate.
+ */
+function CreateProgramDialog({
+  open,
+  onClose,
+  onCreated,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onCreated: (program: ProgramOption) => void;
+}) {
+  const [pending, startTransition] = useTransition();
+  const [name, setName] = useState("");
+  const [duration, setDuration] = useState<ProgramDurationKey>("ONE_MONTH");
+  const [fullPrice, setFullPrice] = useState("");
+  const [installTotal, setInstallTotal] = useState("");
+
+  const priceNumber = Number(fullPrice);
+  const priceValid = Number.isInteger(priceNumber) && priceNumber >= 500;
+
+  // The catalogue's own convention for this duration, shown before anything is
+  // saved rather than appearing afterwards as a number nobody chose.
+  const suggested = priceValid
+    ? deriveProgramPricing({ duration, fullPrice: priceNumber })
+    : null;
+
+  const overrideNumber = Number(installTotal);
+  const overrideValid =
+    installTotal.trim() === "" ||
+    (Number.isInteger(overrideNumber) && overrideNumber >= priceNumber);
+
+  const pricing =
+    priceValid && installTotal.trim() !== "" && overrideValid
+      ? deriveProgramPricing({
+          duration,
+          fullPrice: priceNumber,
+          installTotal: overrideNumber,
+        })
+      : suggested;
+
+  const valid = name.trim().length >= 3 && priceValid && overrideValid;
+
+  const reset = () => {
+    setName("");
+    setDuration("ONE_MONTH");
+    setFullPrice("");
+    setInstallTotal("");
+  };
+
+  const handleCreate = () => {
+    startTransition(async () => {
+      const result = await createRequestProgram({
+        name: name.trim(),
+        duration,
+        fullPrice: priceNumber,
+        installTotal: installTotal.trim() === "" ? undefined : overrideNumber,
+      });
+
+      if (!result.ok) {
+        toast.error(result.error ?? "Could not create the program");
+        return;
+      }
+
+      toast.success(`${result.program.name} created`, {
+        description: `${result.program.durationLabel} · ${formatToNaira(result.program.fullPrice)}. Selectable here, and off the public catalogue.`,
+      });
+      onCreated({
+        slug: result.program.slug,
+        name: result.program.name,
+        durationLabel: result.program.durationLabel,
+        fullPrice: result.program.fullPrice,
+        isCustom: true,
+      });
+      reset();
+    });
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && !pending) {
+          reset();
+          onClose();
+        }
+      }}>
+      <DialogContent className="border-white/10 bg-background text-white sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Wand2 className="h-4 w-4 text-emerald-400" />
+            Create a program
+          </DialogTitle>
+          <DialogDescription className="text-gray-400">
+            For a subject sold on request. It becomes selectable on payment
+            links and works for enrollment, instructor earnings and
+            certificates, but it is not added to the public programs page.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-4">
+          <div className="space-y-2">
+            <Label
+              htmlFor="request-program-name"
+              className="text-gray-400 text-xs">
+              Program name
+            </Label>
+            <Input
+              id="request-program-name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Desktop Publishing"
+              className="bg-black/30 border-white/10 text-white"
+            />
+          </div>
+
+          <div className="space-y-2">
+            <Label className="text-gray-400 text-xs">Duration</Label>
+            <Select
+              value={duration}
+              onValueChange={(value) =>
+                setDuration(value as ProgramDurationKey)
+              }>
+              <SelectTrigger className="bg-black/30 border-white/10 text-white">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {DURATION_ORDER.map((key) => (
+                  <SelectItem key={key} value={key}>
+                    {DURATION_LABELS[key]}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="space-y-2">
+            <Label
+              htmlFor="request-program-price"
+              className="text-gray-400 text-xs">
+              Full price (₦)
+            </Label>
+            <Input
+              id="request-program-price"
+              inputMode="numeric"
+              value={fullPrice}
+              onChange={(e) =>
+                setFullPrice(e.target.value.replace(/[^0-9]/g, ""))
+              }
+              placeholder="90000"
+              className="bg-black/30 border-white/10 text-white"
+            />
+            <p className="text-gray-500 text-[11px]">
+              The list price, which the instructor&apos;s 25% is worked out
+              from. What this student actually pays is the link amount.
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            <Label
+              htmlFor="request-program-install"
+              className="text-gray-400 text-xs">
+              Installment total (₦), optional
+            </Label>
+            <Input
+              id="request-program-install"
+              inputMode="numeric"
+              value={installTotal}
+              onChange={(e) =>
+                setInstallTotal(e.target.value.replace(/[^0-9]/g, ""))
+              }
+              placeholder={
+                suggested
+                  ? String(suggested.installTotal)
+                  : "Set the price first"
+              }
+              className="bg-black/30 border-white/10 text-white"
+            />
+            {pricing ? (
+              <p className="text-gray-500 text-[11px]">
+                Paying over time: {formatToNaira(pricing.installTotal)} in two
+                parts, {formatToNaira(pricing.firstInstall)} then{" "}
+                {formatToNaira(pricing.secondInstall)}.
+                {installTotal.trim() === "" &&
+                  " Left blank, this follows the catalogue for this duration."}
+              </p>
+            ) : (
+              <p className="text-gray-500 text-[11px]">
+                Leave blank to follow the catalogue for this duration.
+              </p>
+            )}
+            {!overrideValid && (
+              <p className="text-red-400 text-[11px]">
+                The installment total cannot be below the full price.
+              </p>
+            )}
+          </div>
+        </div>
+
+        <DialogFooter>
+          <Button
+            variant="ghost"
+            disabled={pending}
+            onClick={() => {
+              reset();
+              onClose();
+            }}>
+            Cancel
+          </Button>
+          <Button disabled={!valid || pending} onClick={handleCreate}>
+            {pending ? "Creating…" : "Create and select"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

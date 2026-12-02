@@ -175,3 +175,28 @@ export function assessRefund({
 
   return { ok: true, amount: roundCurrency(amountPaid), deadline };
 }
+
+/**
+ * How much of a sale a refund gives back, as a fraction of what was paid.
+ *
+ * A mentorship package is refundable session by session, so a refund is not
+ * always the whole payment. Everything behind the money has to move by the
+ * same fraction, or the parts stop adding up to the sale: the student keeps
+ * the delivered sessions, the platform keeps the part of the price that paid
+ * for them, and the mentor keeps their share of that part.
+ */
+export function refundedFraction(refundAmount: number, amountPaid: number) {
+  if (!(amountPaid > 0)) return 1;
+  return Math.min(1, Math.max(0, refundAmount / amountPaid));
+}
+
+/**
+ * The part of an amount accrued behind a sale that survives a refund of that
+ * fraction of it: a tutor's earning, the VAT charged on it, anything else the
+ * sale put on the books.
+ *
+ * Zero for a full refund, the whole amount for a refund of nothing.
+ */
+export function retainedAfterRefund(accrued: number, fraction: number) {
+  return roundCurrency(accrued * (1 - fraction));
+}

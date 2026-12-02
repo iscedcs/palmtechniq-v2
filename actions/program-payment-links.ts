@@ -19,6 +19,10 @@ import {
 import { SITE_URL } from "@/lib/site";
 import { getAvailableCohorts } from "@/lib/cohort";
 import { PROGRAMS } from "@/data/programs";
+import {
+  listCustomPrograms,
+  resolveProgramsBySlug,
+} from "@/lib/programs/resolve";
 
 async function requireAdmin() {
   const session = await auth();
@@ -45,7 +49,14 @@ export async function createProgramPaymentLink(data: CreateProgramPaymentLinkInp
 
   const form = parsed.data;
 
-  const allocation = buildPaymentLinkAllocation(form.items, form.amount);
+  // Resolved once and handed to both steps below. A program on a link is not
+  // always a catalogue program: an admin can create a request-only one for a
+  // subject the published catalogue does not carry.
+  const programs = await resolveProgramsBySlug(
+    form.items.map((item) => item.programSlug),
+  );
+
+  const allocation = buildPaymentLinkAllocation(form.items, form.amount, programs);
   if (!allocation.ok) return { ok: false as const, error: allocation.error };
 
   const expiresAt = form.expiresAt ? new Date(form.expiresAt) : null;
@@ -55,7 +66,7 @@ export async function createProgramPaymentLink(data: CreateProgramPaymentLinkInp
 
   let resolved;
   try {
-    resolved = await ensureProgramsAndCohorts(form.items);
+    resolved = await ensureProgramsAndCohorts(form.items, programs);
   } catch (err: any) {
     return { ok: false as const, error: err?.message || "Invalid program or cohort" };
   }
@@ -149,19 +160,38 @@ export async function getProgramPaymentLinks() {
   };
 }
 
-/** Programs + cohorts for the create form. */
+/**
+ * Programs + cohorts for the create form.
+ *
+ * The published catalogue first, then any request-only programs an admin has
+ * created. They are flagged rather than merged so the picker can group them:
+ * an unlisted program is a different kind of thing and the admin choosing one
+ * should be able to see that.
+ */
 export async function getPaymentLinkFormOptions() {
   const session = await requireAdmin();
   if (!session) return { ok: false as const, error: "Forbidden" };
 
+  const custom = await listCustomPrograms();
+
   return {
     ok: true as const,
-    programs: PROGRAMS.map((p) => ({
-      slug: p.slug,
-      name: p.name,
-      durationLabel: p.durationLabel,
-      fullPrice: p.fullPrice,
-    })),
+    programs: [
+      ...PROGRAMS.map((p) => ({
+        slug: p.slug,
+        name: p.name,
+        durationLabel: p.durationLabel,
+        fullPrice: p.fullPrice,
+        isCustom: false,
+      })),
+      ...custom.map((p) => ({
+        slug: p.slug,
+        name: p.name,
+        durationLabel: p.durationLabel,
+        fullPrice: p.fullPrice,
+        isCustom: true,
+      })),
+    ],
     cohorts: getAvailableCohorts().map((c) => ({
       value: c.value,
       label: c.displayName,

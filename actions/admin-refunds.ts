@@ -5,8 +5,13 @@ import { db } from "@/lib/db";
 import { notify } from "@/lib/notify";
 import { creditWallet } from "@/lib/payments/wallet";
 import { paystackCreateRefund } from "@/lib/payments/paystack-api";
-import { assessRefund, type RefundSubject } from "@/lib/payments/refund";
-import { toKobo } from "@/lib/payments/revenue";
+import {
+  assessRefund,
+  refundedFraction,
+  retainedAfterRefund,
+  type RefundSubject,
+} from "@/lib/payments/refund";
+import { roundCurrency, toKobo } from "@/lib/payments/revenue";
 import { PLATFORM_EVENTS, trackEvent } from "@/lib/analytics/track";
 
 /**
@@ -39,6 +44,22 @@ import { PLATFORM_EVENTS, trackEvent } from "@/lib/analytics/track";
 
 /** Only the fields both call sites read off an earning. */
 type EarningSlice = { status: string; amount: number };
+
+/**
+ * Tutor money already released, scaled to the part of the sale going back.
+ *
+ * Released earnings are reported rather than reversed, and the figure has to
+ * be the part that is actually owed back. On a part-refunded package the
+ * mentor keeps their share of the sessions they delivered, so claiming the
+ * whole released amount needed recovering would ask them for money they had
+ * earned.
+ */
+function unrecoverableShare(earnings: EarningSlice[], fraction: number) {
+  const released = earnings
+    .filter((e) => e.status === "AVAILABLE" || e.status === "PAID")
+    .reduce((sum, e) => sum + e.amount, 0);
+  return roundCurrency(released * fraction);
+}
 
 /** Shape both the refund and the preview need in order to classify a payment. */
 type ClassifiableTx = {
@@ -137,6 +158,8 @@ export type RefundResult =
       /** True when Paystack had already refunded this and we caught up. */
       alreadyRefundedAtPaystack: boolean;
       earningsCancelled: number;
+      /** Earnings kept, at a smaller amount, because only part went back. */
+      earningsReduced: number;
       enrollmentsRevoked: number;
       creditReturned: number;
       vatReversed: number;
@@ -243,12 +266,15 @@ export async function refundTransaction({
     };
   }
 
+  // How much of the sale is going back. Below 1 for a part-used mentorship
+  // package, where only the unused sessions are refundable.
+  const refundedShare = refundedFraction(amount, tx.amount);
+
   // Already released to the tutor: reported, never silently reversed.
-  const unrecoverableTutorShare = tx.tutorEarnings
-    .filter(
-      (e: EarningSlice) => e.status === "AVAILABLE" || e.status === "PAID",
-    )
-    .reduce((sum: number, e: EarningSlice) => sum + e.amount, 0);
+  const unrecoverableTutorShare = unrecoverableShare(
+    tx.tutorEarnings,
+    refundedShare,
+  );
 
   // Mirrors the abandoned-checkout path: credit spent on this purchase goes
   // back as credit, and `creditRefunded` on the metadata is the guard that
@@ -300,10 +326,39 @@ export async function refundTransaction({
 
     // Only PENDING earnings. An AVAILABLE or PAID one is counted above and
     // left alone: reversing it is a clawback, not a refund.
-    const earnings = await px.tutorEarning.updateMany({
-      where: { transactionId: tx.id, status: "PENDING" },
-      data: { status: "CANCELLED" },
-    });
+    //
+    // A partial refund REDUCES the earning rather than cancelling it. A
+    // mentorship package is refundable session by session, and the mentor
+    // earned their share of the sessions they delivered. Cancelling the whole
+    // accrual took that back as well: the platform kept the retained part of
+    // the price in full while the mentor was paid nothing for teaching that
+    // had actually happened. `splitPercent` is left as it was on purpose,
+    // because the reduced amount is still that percentage of the part of the
+    // sale the platform is keeping.
+    let earningsCancelled = 0;
+    let earningsReduced = 0;
+
+    if (refundedShare >= 1) {
+      const cancelled = await px.tutorEarning.updateMany({
+        where: { transactionId: tx.id, status: "PENDING" },
+        data: { status: "CANCELLED" },
+      });
+      earningsCancelled = cancelled.count;
+    } else {
+      for (const earning of tx.tutorEarnings) {
+        if (earning.status !== "PENDING") continue;
+        const retained = retainedAfterRefund(earning.amount, refundedShare);
+        // Conditional on PENDING, so an earning the release sweep claimed in
+        // the meantime is neither cancelled nor rewritten behind it.
+        const written = await px.tutorEarning.updateMany({
+          where: { id: earning.id, status: "PENDING" },
+          data: retained > 0 ? { amount: retained } : { status: "CANCELLED" },
+        });
+        if (written.count === 0) continue;
+        if (retained > 0) earningsReduced += 1;
+        else earningsCancelled += 1;
+      }
+    }
 
     // Access goes. Every gate in the app admits ACTIVE and COMPLETED only.
     //
@@ -368,9 +423,17 @@ export async function refundTransaction({
 
     // VAT on a refunded sale was never owed. Only an unremitted entry can be
     // reversed here; once remitted it is a matter for the next return.
+    //
+    // A partial refund reduces the entry rather than reversing it, for the
+    // same reason the earning above is reduced: VAT on the part of the sale
+    // the platform keeps is still owed. Nothing charges VAT and refunds in
+    // part today, so this is here to keep both halves of the ledger moving
+    // together, not to correct a figure anyone has seen.
+    const vatAmount = tx.vatEntries?.amount ?? 0;
+    const vatRetained = retainedAfterRefund(vatAmount, refundedShare);
     const vat = await px.vatLedger.updateMany({
       where: { transactionId: tx.id, status: "PENDING" },
-      data: { status: "REVERSED" },
+      data: vatRetained > 0 ? { amount: vatRetained } : { status: "REVERSED" },
     });
 
     if (creditToReturn > 0) {
@@ -384,9 +447,10 @@ export async function refundTransaction({
     }
 
     return {
-      earningsCancelled: earnings.count,
+      earningsCancelled,
+      earningsReduced,
       enrollmentsRevoked: enrollments.count,
-      vatReversed: vat.count > 0 ? (tx.vatEntries?.amount ?? 0) : 0,
+      vatReversed: vat.count > 0 ? roundCurrency(vatAmount - vatRetained) : 0,
     };
   });
 
@@ -411,6 +475,8 @@ export async function refundTransaction({
       studentId: tx.userId,
       courseIds,
       earningsCancelled: result.earningsCancelled,
+      earningsReduced: result.earningsReduced,
+      refundedShare,
       unrecoverableTutorShare,
       alreadyRefundedAtPaystack: refund.alreadyRefunded,
     },
@@ -430,6 +496,7 @@ export async function refundTransaction({
     amount,
     alreadyRefundedAtPaystack: refund.alreadyRefunded,
     earningsCancelled: result.earningsCancelled,
+    earningsReduced: result.earningsReduced,
     enrollmentsRevoked: result.enrollmentsRevoked,
     creditReturned: creditToReturn,
     vatReversed: result.vatReversed,
@@ -484,10 +551,11 @@ export async function previewRefund(transactionId: string) {
     ok: true as const,
     assessment,
     amountPaid: tx.amount,
-    unrecoverableTutorShare: tx.tutorEarnings
-      .filter(
-        (e: EarningSlice) => e.status === "AVAILABLE" || e.status === "PAID",
-      )
-      .reduce((sum: number, e: EarningSlice) => sum + e.amount, 0),
+    // Scaled the way the refund will scale it: an override returns the whole
+    // payment, otherwise only the assessed amount goes back.
+    unrecoverableTutorShare: unrecoverableShare(
+      tx.tutorEarnings,
+      refundedFraction(assessment.ok ? assessment.amount : tx.amount, tx.amount),
+    ),
   };
 }
