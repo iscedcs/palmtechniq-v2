@@ -16,7 +16,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { cn } from "@/lib/utils";
-import { Bookmark, Loader2, WifiOff } from "lucide-react";
+import { ExamRichText } from "@/components/shared/exam-rich-text";
+import { Bookmark, ChevronDown, FileText, Loader2, WifiOff } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -33,7 +34,50 @@ export type RunnerQuestion = {
   mediaUrls: string[];
   answer: unknown;
   isFlagged: boolean;
+  section: { id: string; title: string; instructions: string | null };
+  passage: { key: string; title: string; body: string } | null;
 };
+
+/**
+ * What the page is drawn from: section headers, scenario groups (a passage and
+ * the run of questions under it) and standalone questions, in paper order.
+ */
+type Block =
+  | { kind: "section"; section: RunnerQuestion["section"]; count: number; first: number }
+  | {
+      kind: "group";
+      passage: NonNullable<RunnerQuestion["passage"]>;
+      questions: RunnerQuestion[];
+    }
+  | { kind: "single"; question: RunnerQuestion };
+
+function buildBlocks(visible: RunnerQuestion[], all: RunnerQuestion[], showSections: boolean): Block[] {
+  const blocks: Block[] = [];
+  let lastSection: string | null = null;
+
+  for (const q of visible) {
+    if (showSections && q.section.id !== lastSection) {
+      lastSection = q.section.id;
+      blocks.push({
+        kind: "section",
+        section: q.section,
+        count: all.filter((x) => x.section.id === q.section.id).length,
+        first: all.findIndex((x) => x.section.id === q.section.id),
+      });
+    }
+
+    const prev = blocks[blocks.length - 1];
+    if (q.passage && prev?.kind === "group" && prev.passage.key === q.passage.key) {
+      prev.questions.push(q);
+    } else if (q.passage) {
+      blocks.push({ kind: "group", passage: q.passage, questions: [q] });
+    } else {
+      blocks.push({ kind: "single", question: q });
+    }
+  }
+
+  return blocks;
+}
 
 export type ExamRunnerProps = {
   examId: string;
@@ -205,8 +249,12 @@ export function ExamRunnerClient({
       setIndex(clamped);
       const id = questions[clamped]?.id;
       if (id) setSeen((prev) => new Set(prev).add(id));
+      // In one-per-page mode the page changes; otherwise bring the card into view.
+      if (id && !onePerPage) {
+        document.getElementById(`q-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
     },
-    [questions],
+    [questions, onePerPage],
   );
 
   const answeredCount = questions.filter((q) =>
@@ -214,8 +262,89 @@ export function ExamRunnerClient({
   ).length;
   const unanswered = questions.length - answeredCount;
 
-  const visible = onePerPage ? [questions[index]].filter(Boolean) : questions;
+  const visible = useMemo(
+    () => (onePerPage ? [questions[index]].filter(Boolean) : questions),
+    [onePerPage, questions, index],
+  );
   const isUrgent = remaining <= 5 * 60_000;
+
+  const positionOf = useMemo(
+    () => new Map(questions.map((q, i) => [q.id, i])),
+    [questions],
+  );
+  const hasManySections = useMemo(
+    () => new Set(questions.map((q) => q.section.id)).size > 1,
+    [questions],
+  );
+  const hasPassages = useMemo(() => questions.some((q) => q.passage), [questions]);
+  const blocks = useMemo(
+    // One-per-page shows the section as an eyebrow instead of a full header.
+    () => buildBlocks(visible, questions, hasManySections && !onePerPage),
+    [visible, questions, hasManySections, onePerPage],
+  );
+
+  const renderCard = (question: RunnerQuestion) => {
+    const position = positionOf.get(question.id) ?? 0;
+    return (
+      <Card id={`q-${question.id}`} className="scroll-mt-40">
+        <CardContent className="space-y-4 p-5">
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0 flex-1 space-y-2">
+              <div className="flex items-center gap-2">
+                <Badge variant="secondary">Question {position + 1}</Badge>
+                <span className="text-xs text-gray-400">
+                  {question.points} {question.points === 1 ? "point" : "points"}
+                </span>
+              </div>
+              <ExamRichText className="text-base font-medium">{question.stem}</ExamRichText>
+            </div>
+
+            <Button
+              type="button"
+              variant={flagged.has(question.id) ? "default" : "outline"}
+              size="sm"
+              className="shrink-0"
+              onClick={() => toggleFlag(question.id)}
+              aria-pressed={flagged.has(question.id)}>
+              <Bookmark className="size-3.5 sm:mr-1" />
+              <span className="hidden sm:inline">
+                {flagged.has(question.id) ? "Marked" : "Mark for review"}
+              </span>
+            </Button>
+          </div>
+
+          {question.mediaUrls.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {question.mediaUrls.map((url) => (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img key={url} src={url} alt="" className="max-h-64 rounded-lg border" />
+              ))}
+            </div>
+          )}
+
+          <QuestionField
+            questionId={question.id}
+            questionType={question.questionType}
+            options={question.options}
+            answer={answers[question.id]}
+            disabled={submitting}
+            onChange={(value) => setAnswer(question.id, value)}
+          />
+        </CardContent>
+      </Card>
+    );
+  };
+
+  // The navigator, split by section when the paper has more than one.
+  const navGroups = useMemo(() => {
+    const groups: { id: string; title: string; items: { q: RunnerQuestion; i: number }[] }[] = [];
+    questions.forEach((q, i) => {
+      const last = groups[groups.length - 1];
+      if (last && last.id === q.section.id) last.items.push({ q, i });
+      else groups.push({ id: q.section.id, title: q.section.title, items: [{ q, i }] });
+    });
+    return groups;
+  }, [questions]);
 
   const saveLabel =
     status === "offline"
@@ -229,7 +358,7 @@ export function ExamRunnerClient({
             : "No changes yet";
 
   return (
-    <div className="mx-auto max-w-5xl px-4 pt-20">
+    <div className={cn("mx-auto px-4 pt-20", hasPassages ? "max-w-7xl" : "max-w-5xl")}>
       {/* Header: title, progress, clock */}
       <div className="sticky top-0 z-20 -mx-4 mb-6 border-b bg-background/95 px-4 py-3 backdrop-blur">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -275,65 +404,51 @@ export function ExamRunnerClient({
         />
       </div>
 
-      <div className="grid gap-6 lg:grid-cols-[1fr_220px]">
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[minmax(0,1fr)_220px]">
         {/* Questions */}
         <div className="space-y-6">
-          {visible.map((question) => {
-            const position = questions.findIndex((q) => q.id === question.id);
+          {onePerPage && visible[0] && hasManySections && (
+            <p className="text-xs font-medium uppercase tracking-wider text-primary">
+              {visible[0].section.title}
+            </p>
+          )}
+
+          {blocks.map((block) => {
+            if (block.kind === "section") {
+              return (
+                <SectionHeader
+                  key={`s-${block.section.id}`}
+                  title={block.section.title}
+                  instructions={block.section.instructions}
+                  from={block.first + 1}
+                  to={block.first + block.count}
+                />
+              );
+            }
+
+            if (block.kind === "single") {
+              return <div key={block.question.id}>{renderCard(block.question)}</div>;
+            }
+
+            const groupAll = questions.filter((q) => q.passage?.key === block.passage.key);
+            const range = groupAll.map((q) => positionOf.get(q.id)! + 1);
             return (
-              <Card key={question.id}>
-                <CardContent className="space-y-4 p-5">
-                  <div className="flex items-start justify-between gap-4">
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <Badge variant="secondary">
-                          Question {position + 1}
-                        </Badge>
-                        <span className="text-xs text-gray-400">
-                          {question.points}{" "}
-                          {question.points === 1 ? "point" : "points"}
-                        </span>
-                      </div>
-                      <p className="whitespace-pre-wrap text-base font-medium">
-                        {question.stem}
-                      </p>
-                    </div>
-
-                    <Button
-                      type="button"
-                      variant={flagged.has(question.id) ? "default" : "outline"}
-                      size="sm"
-                      onClick={() => toggleFlag(question.id)}
-                      aria-pressed={flagged.has(question.id)}>
-                      <Bookmark className="mr-1 size-3.5" />
-                      {flagged.has(question.id) ? "Marked" : "Mark for review"}
-                    </Button>
-                  </div>
-
-                  {question.mediaUrls.length > 0 && (
-                    <div className="flex flex-wrap gap-2">
-                      {question.mediaUrls.map((url) => (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          key={url}
-                          src={url}
-                          alt=""
-                          className="max-h-64 rounded-lg border"
-                        />
-                      ))}
-                    </div>
-                  )}
-
-                  <QuestionField
-                    questionId={question.id}
-                    questionType={question.questionType}
-                    options={question.options}
-                    answer={answers[question.id]}
-                    disabled={submitting}
-                    onChange={(value) => setAnswer(question.id, value)}
-                  />
-                </CardContent>
-              </Card>
+              <section
+                key={`g-${block.passage.key}-${block.questions[0].id}`}
+                className="grid grid-cols-[minmax(0,1fr)] gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] lg:gap-6"
+                aria-label={`Scenario: ${block.passage.title}`}>
+                <PassagePanel
+                  title={block.passage.title}
+                  body={block.passage.body}
+                  from={Math.min(...range)}
+                  to={Math.max(...range)}
+                />
+                <div className="space-y-4">
+                  {block.questions.map((q) => (
+                    <div key={q.id}>{renderCard(q)}</div>
+                  ))}
+                </div>
+              </section>
             );
           })}
 
@@ -369,34 +484,46 @@ export function ExamRunnerClient({
               <p className="mb-3 text-xs font-medium uppercase tracking-wide text-gray-400">
                 Questions
               </p>
-              <div className="grid grid-cols-6 gap-1.5 lg:grid-cols-5">
-                {questions.map((q, i) => {
-                  const done = isAnswered(q.questionType, answers[q.id]);
-                  return (
-                    <button
-                      key={q.id}
-                      type="button"
-                      onClick={() => goTo(i)}
-                      aria-label={`Question ${i + 1}${done ? ", answered" : ""}${
-                        flagged.has(q.id) ? ", marked for review" : ""
-                      }`}
-                      aria-current={i === index}
-                      className={cn(
-                        "relative aspect-square rounded-md border text-xs font-medium transition-colors",
-                        done
-                          ? "border-primary bg-primary text-primary-foreground"
-                          : seen.has(q.id)
-                            ? "bg-white/10"
-                            : "bg-background",
-                        i === index && "ring-2 ring-ring ring-offset-1",
-                      )}>
-                      {i + 1}
-                      {flagged.has(q.id) && (
-                        <Bookmark className="absolute -right-0.5 -top-0.5 size-2.5 fill-amber-500 text-amber-500" />
-                      )}
-                    </button>
-                  );
-                })}
+              <div className="max-h-[50vh] space-y-3 overflow-y-auto pr-1 lg:max-h-[calc(100vh-22rem)]">
+                {navGroups.map((group) => (
+                  <div key={group.id}>
+                    {navGroups.length > 1 && (
+                      <p className="mb-1.5 truncate text-[11px] text-gray-400" title={group.title}>
+                        {group.title}
+                      </p>
+                    )}
+                    <div className="grid grid-cols-6 gap-1.5 lg:grid-cols-5">
+                      {group.items.map(({ q, i }) => {
+                        const done = isAnswered(q.questionType, answers[q.id]);
+                        return (
+                          <button
+                            key={q.id}
+                            type="button"
+                            onClick={() => goTo(i)}
+                            aria-label={`Question ${i + 1}${done ? ", answered" : ""}${
+                              flagged.has(q.id) ? ", marked for review" : ""
+                            }`}
+                            aria-current={i === index}
+                            className={cn(
+                              "relative aspect-square rounded-md border text-xs font-medium transition-colors",
+                              done
+                                ? "border-primary bg-primary text-primary-foreground"
+                                : seen.has(q.id)
+                                  ? "bg-white/10"
+                                  : "bg-background",
+                              q.passage && !done && "border-dashed",
+                              i === index && "ring-2 ring-ring ring-offset-1",
+                            )}>
+                            {i + 1}
+                            {flagged.has(q.id) && (
+                              <Bookmark className="absolute -right-0.5 -top-0.5 size-2.5 fill-amber-500 text-amber-500" />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
               </div>
 
               <dl className="mt-4 space-y-1 text-xs text-gray-400">
@@ -468,5 +595,83 @@ export function ExamRunnerClient({
         </AlertDialogContent>
       </AlertDialog>
     </div>
+  );
+}
+
+function SectionHeader({
+  title,
+  instructions,
+  from,
+  to,
+}: {
+  title: string;
+  instructions: string | null;
+  from: number;
+  to: number;
+}) {
+  return (
+    <header className="border-b border-primary/30 pb-3 pt-4 first:pt-0">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="text-lg font-semibold tracking-tight">{title}</h2>
+        <span className="text-xs tabular-nums text-gray-400">
+          {from === to ? `Question ${from}` : `Questions ${from}–${to}`}
+        </span>
+      </div>
+      {instructions && (
+        <ExamRichText className="mt-1 text-sm text-gray-400">{instructions}</ExamRichText>
+      )}
+    </header>
+  );
+}
+
+/**
+ * The shared scenario. Pinned beside its questions on wide screens so the
+ * candidate never scrolls away from the evidence; on narrow screens it sits
+ * above them and can be folded away once read.
+ */
+function PassagePanel({
+  title,
+  body,
+  from,
+  to,
+}: {
+  title: string;
+  body: string;
+  from: number;
+  to: number;
+}) {
+  const [open, setOpen] = useState(true);
+
+  return (
+    <aside className="lg:sticky lg:top-36 lg:self-start">
+      <div className="overflow-hidden rounded-xl border border-primary/30 bg-primary/[0.04]">
+        <div className="flex items-start justify-between gap-3 border-b border-primary/20 px-4 py-3">
+          <div className="min-w-0">
+            <p className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-primary">
+              <FileText className="size-3.5" />
+              Scenario · {from === to ? `Question ${from}` : `Questions ${from}–${to}`}
+            </p>
+            <h3 className="mt-0.5 font-semibold leading-snug">{title}</h3>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="shrink-0 lg:hidden"
+            onClick={() => setOpen((v) => !v)}
+            aria-expanded={open}>
+            {open ? "Hide" : "Show"}
+            <ChevronDown className={cn("ml-1 size-4 transition-transform", open && "rotate-180")} />
+          </Button>
+        </div>
+        <div
+          className={cn(
+            "px-4 py-3 text-sm leading-relaxed lg:block lg:max-h-[calc(100vh-14rem)] lg:overflow-y-auto",
+            open ? "block" : "hidden",
+          )}>
+          <ExamRichText>{body}</ExamRichText>
+        </div>
+      </div>
+    </aside>
   );
 }

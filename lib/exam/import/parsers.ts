@@ -22,7 +22,15 @@ export type ParsedQuestion = {
   points: number;
   difficulty: "EASY" | "MEDIUM" | "HARD";
   topics: string[];
+  /**
+   * The shared scenario this question is asked about, if any. `key` groups the
+   * questions of one import that share it; it is replaced by a real passage id
+   * at commit.
+   */
+  passage?: ParsedPassage | null;
 };
+
+export type ParsedPassage = { key: string; title: string; body: string };
 
 export type ParsedRow = {
   /** 1-based, and counts the header, so it matches what the tutor sees. */
@@ -32,7 +40,7 @@ export type ParsedRow = {
   errors: string[];
 };
 
-export type ImportFormat = "csv" | "paste" | "gift" | "aiken";
+export type ImportFormat = "csv" | "paste" | "gift" | "aiken" | "paper";
 
 // ─── CSV ─────────────────────────────────────────────────────────────────────
 
@@ -550,6 +558,309 @@ export function parseGift(text: string): ParsedRow[] {
   });
 }
 
+// ─── Paper ───────────────────────────────────────────────────────────────────
+
+/**
+ * The "paper" format: an exam written the way tutors already write one.
+ * A superset of Aiken, so every Aiken file is also a valid paper.
+ *
+ *   # Section A: Multiple choice          -> topic tag
+ *   ## The OSI Model                      -> topic tag
+ *
+ *   4. ARP spoofing targets which layer?  (the number is optional)
+ *   A. Layer 3
+ *   B. Layer 2
+ *   ANSWER: B
+ *   EXPLANATION: ARP maps IP to MAC on the local segment.   (optional)
+ *   POINTS: 2                                               (optional)
+ *
+ *   === SCENARIO: PayLink Africa
+ *   Markdown body. ```fenced``` code keeps its layout.
+ *   === QUESTIONS
+ *   58. Which hosts may you test?
+ *   ...
+ *   === END SCENARIO                      (optional; a heading also ends it)
+ *
+ * Lines starting with // are comments.
+ *
+ * Stems and options are markdown. Inside a ``` fence nothing is interpreted,
+ * so a line like "A. foo" in a log is never mistaken for an option.
+ */
+const DIRECTIVE = /^(ANSWER|EXPLANATION|POINTS|MARKS|TYPE|DIFFICULTY):\s*(.*)$/i;
+const OPTION_LINE = /^\(?([A-Za-z])[.)]\s+(.*)$/;
+const SCENARIO_START = /^===\s*(?:SCENARIO|PASSAGE|CASE\s*STUDY)\b\s*:?\s*(.*)$/i;
+const SCENARIO_QUESTIONS = /^===\s*QUESTIONS\s*$/i;
+const SCENARIO_END = /^===\s*END(?:\s+(?:SCENARIO|PASSAGE|CASE\s*STUDY))?\s*$/i;
+
+export function parsePaper(text: string): ParsedRow[] {
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
+  const out: ParsedRow[] = [];
+
+  let section = "";
+  let topic = "";
+  let passage: ParsedPassage | null = null;
+  let passageCount = 0;
+  /** Collecting a scenario body until "=== QUESTIONS". */
+  let inPassageBody = false;
+  let passageTitle = "";
+  let passageLines: string[] = [];
+
+  type Draft = {
+    startLine: number;
+    stemLines: string[];
+    options: string[];
+    answer: string | null;
+    explanation: string | null;
+    points: string | null;
+    type: string | null;
+    difficulty: string | null;
+    rawLines: string[];
+  };
+  let q: Draft | null = null;
+  let inFence = false;
+
+  const newDraft = (lineNo: number): Draft => ({
+    startLine: lineNo,
+    stemLines: [],
+    options: [],
+    answer: null,
+    explanation: null,
+    points: null,
+    type: null,
+    difficulty: null,
+    rawLines: [],
+  });
+
+  const flush = () => {
+    if (!q) return;
+    const d = q;
+    q = null;
+    inFence = false;
+
+    const stem = trimBlankLines(d.stemLines)
+      .join("\n")
+      .replace(/^\s*(?:Q(?:uestion)?\s*)?\d+[.):]\s+/i, "")
+      .trim();
+    if (!stem && d.options.length === 0 && !d.answer) return;
+
+    const errors: string[] = [];
+    if (!stem) errors.push("No question text");
+
+    const declared = d.type ? normalizeType(d.type) : null;
+    if (d.type && !declared) errors.push(`"${d.type}" is not a question type we recognise`);
+
+    const options = d.options.map((o) => o.trim()).filter(Boolean);
+    let questionType: QuestionType = declared ?? "MULTIPLE_CHOICE";
+    let correctAnswer: unknown = null;
+    const answer = d.answer?.trim() ?? "";
+
+    if (!declared && options.length === 0 && /^(true|false|t|f)$/i.test(answer)) {
+      questionType = "TRUE_FALSE";
+    }
+
+    if (!answer && questionType !== "ESSAY" && questionType !== "SHORT_ANSWER" && questionType !== "CODE") {
+      errors.push("No ANSWER line");
+    } else if (questionType === "TRUE_FALSE") {
+      correctAnswer = /^(true|t|yes|1)$/i.test(answer);
+    } else if (questionType === "MULTI_SELECT" || (!declared && /^[A-Za-z](\s*[,;|]\s*[A-Za-z])+$/.test(answer))) {
+      questionType = "MULTI_SELECT";
+      const picks = answer.split(/[,;|]/).map((t) => t.trim()).filter(Boolean);
+      const resolved: string[] = [];
+      for (const pick of picks) {
+        const idx = letterToIndex(pick);
+        if (idx === null || options[idx] === undefined) {
+          errors.push(`ANSWER "${pick}" does not match any option`);
+        } else {
+          resolved.push(options[idx]);
+        }
+      }
+      correctAnswer = resolved;
+    } else if (questionType === "MULTIPLE_CHOICE") {
+      const idx = letterToIndex(answer);
+      if (idx === null || options[idx] === undefined) {
+        errors.push(`ANSWER "${answer}" does not match any option`);
+      } else {
+        correctAnswer = options[idx];
+      }
+    } else if (questionType === "NUMERIC") {
+      const n = Number(answer);
+      if (!Number.isFinite(n)) errors.push(`"${answer}" is not a number`);
+      correctAnswer = n;
+    } else if (questionType === "FILL_IN_BLANK") {
+      correctAnswer = answer.split(/[|;]/).map((s) => s.trim()).filter(Boolean);
+    } else {
+      // Essay, short answer, code: marked by hand. Any ANSWER text is a model
+      // answer for the marker, so it travels as the explanation.
+      correctAnswer = {};
+      if (answer && !d.explanation) d.explanation = `Model answer: ${answer}`;
+    }
+
+    if ((questionType === "MULTIPLE_CHOICE" || questionType === "MULTI_SELECT") && options.length < 2) {
+      errors.push("Needs at least two options");
+    }
+
+    const points = d.points ? Number(d.points) : 1;
+    if (d.points && !Number.isFinite(points)) errors.push(`"${d.points}" is not a valid mark`);
+
+    out.push({
+      rowNumber: d.startLine,
+      raw: d.rawLines.join("\n"),
+      question: {
+        stem,
+        questionType,
+        options: options.length > 0 ? options : null,
+        correctAnswer,
+        explanation: d.explanation?.trim() || null,
+        points: Number.isFinite(points) ? points : 1,
+        difficulty: normalizeDifficulty(d.difficulty ?? undefined),
+        topics: [section, topic].filter(Boolean),
+        passage,
+      },
+      errors,
+    });
+  };
+
+  const startPassage = () => {
+    passageCount++;
+    passage = {
+      key: `p${passageCount}`,
+      title: passageTitle || `Scenario ${passageCount}`,
+      body: trimBlankLines(passageLines).join("\n"),
+    };
+    inPassageBody = false;
+    passageLines = [];
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const lineNo = i + 1;
+    const rawLine = lines[i];
+    const line = rawLine.trim();
+
+    // ── Scenario body: verbatim until "=== QUESTIONS" ──
+    if (inPassageBody) {
+      if (SCENARIO_QUESTIONS.test(line)) {
+        startPassage();
+      } else if (SCENARIO_END.test(line)) {
+        // A scenario with no questions under it: drop it rather than guess.
+        inPassageBody = false;
+        passageLines = [];
+      } else {
+        passageLines.push(rawLine);
+      }
+      continue;
+    }
+
+    // ── Inside a code fence in a stem: verbatim ──
+    if (q && inFence) {
+      q.stemLines.push(rawLine);
+      q.rawLines.push(rawLine);
+      if (/^\s*```/.test(rawLine)) inFence = false;
+      continue;
+    }
+
+    // ── Structure: headings and scenario markers close the open question ──
+    const scenario = line.match(SCENARIO_START);
+    if (scenario) {
+      flush();
+      passage = null;
+      passageTitle = scenario[1].trim();
+      passageLines = [];
+      inPassageBody = true;
+      continue;
+    }
+    if (SCENARIO_END.test(line)) {
+      flush();
+      passage = null;
+      continue;
+    }
+    if (SCENARIO_QUESTIONS.test(line)) continue;
+    if (line.startsWith("//")) continue;
+
+    // Only # and ## are structure; ### and below stay in the stem as markdown.
+    const heading = line.match(/^(#{1,2})\s+(.*)$/);
+    if (heading) {
+      flush();
+      passage = null;
+      if (heading[1].length === 1) {
+        section = heading[2].trim();
+        topic = "";
+      } else {
+        topic = heading[2].trim();
+      }
+      continue;
+    }
+
+    // ── Directives ──
+    const directive = line.match(DIRECTIVE);
+    if (directive && q) {
+      const [, name, value] = directive;
+      q.rawLines.push(rawLine);
+      switch (name.toUpperCase()) {
+        case "ANSWER":
+          q.answer = value;
+          break;
+        case "EXPLANATION":
+          q.explanation = value;
+          break;
+        case "POINTS":
+        case "MARKS":
+          q.points = value;
+          break;
+        case "TYPE":
+          q.type = value;
+          break;
+        case "DIFFICULTY":
+          q.difficulty = value;
+          break;
+      }
+      continue;
+    }
+
+    if (!line) {
+      if (q && q.options.length === 0 && !q.answer) q.stemLines.push("");
+      continue;
+    }
+
+    // A new question starts after the previous one's ANSWER, or from nothing.
+    // Directives after ANSWER (EXPLANATION, POINTS) were handled above.
+    if (!q || q.answer !== null) {
+      flush();
+      q = newDraft(lineNo);
+    }
+
+    const option = line.match(OPTION_LINE);
+    if (option && q.stemLines.some((l) => l.trim())) {
+      q.options.push(option[2].trim());
+      q.rawLines.push(rawLine);
+      continue;
+    }
+
+    if (q.options.length > 0) {
+      // A wrapped option: the PDF-to-text case, where a long option runs on.
+      q.options[q.options.length - 1] += ` ${line}`;
+      q.rawLines.push(rawLine);
+      continue;
+    }
+
+    q.stemLines.push(rawLine);
+    q.rawLines.push(rawLine);
+    if (/^\s*```/.test(rawLine)) inFence = true;
+  }
+
+  if (inPassageBody) startPassage();
+  flush();
+
+  return out;
+}
+
+function trimBlankLines(lines: string[]): string[] {
+  let start = 0;
+  let end = lines.length;
+  while (start < end && !lines[start].trim()) start++;
+  while (end > start && !lines[end - 1].trim()) end--;
+  return lines.slice(start, end).map((l) => l.replace(/\s+$/, ""));
+}
+
 // ─── Auto-detect ─────────────────────────────────────────────────────────────
 
 /**
@@ -560,7 +871,18 @@ export function parseGift(text: string): ParsedRow[] {
  */
 export function detectFormat(text: string): ImportFormat {
   const sample = text.trim();
-  if (/^ANSWER:/im.test(sample)) return "aiken";
+  if (/^ANSWER:/im.test(sample)) {
+    // The paper format is a superset of Aiken: headings, scenarios, numbered
+    // questions or code fences mean the richer parser is needed. Plain Aiken
+    // still parses identically under it, but keeps its own label.
+    const paperMarkers =
+      /^#{1,2}\s+\S/m.test(sample) ||
+      /^===\s*(SCENARIO|PASSAGE|CASE STUDY)/im.test(sample) ||
+      /^```/m.test(sample) ||
+      /^\d+[.)]\s+\S/m.test(sample) ||
+      /^(EXPLANATION|POINTS|MARKS|TYPE):/im.test(sample);
+    return paperMarkers ? "paper" : "aiken";
+  }
   if (/\{[^}]*[=~#][^}]*\}/.test(sample) || /^::/m.test(sample)) return "gift";
 
   const firstLine = sample.split(/\r?\n/, 1)[0] ?? "";
@@ -607,6 +929,8 @@ export function parseQuestions(
   switch (chosen) {
     case "aiken":
       return { format: chosen, rows: parseAiken(text) };
+    case "paper":
+      return { format: chosen, rows: parsePaper(text) };
     case "gift":
       return { format: chosen, rows: parseGift(text) };
     case "csv":
@@ -626,3 +950,101 @@ export const CSV_TEMPLATE = [
   '"The ____ layer is responsible for routing.",fill_in_blank,,"network|layer 3",,5,medium,osi',
   '"Explain why TCP suits file transfer.",essay,,,,20,hard,networking',
 ].join("\n");
+
+/**
+ * The downloadable paper template. Written as a real (short) exam so a tutor
+ * can see every feature in use and copy the shape, rather than read a spec.
+ */
+export const PAPER_TEMPLATE = `// PalmTechnIQ exam paper template. Lines starting with // are ignored.
+//
+// "# Section ..."   starts a section; "## Topic" starts a topic inside it.
+//                   Both become tags you can filter on when building an exam.
+// A question is its text, then options A. B. C. D., then an ANSWER: line.
+// Every question ends with ANSWER: (leave it empty for an essay).
+// Optional lines after ANSWER:  EXPLANATION:  POINTS:  DIFFICULTY:  TYPE:
+// Put code, commands and logs between \`\`\` fences so they keep their layout,
+// and wrap a command used as an option in backticks: \`like this\`.
+// A scenario shared by several questions goes between "=== SCENARIO: title"
+// and "=== QUESTIONS". Its questions follow; "=== END SCENARIO" closes it.
+// Students see the scenario pinned beside its questions.
+
+# Section A: Multiple choice
+
+## The OSI Model
+
+1. ARP spoofing primarily targets which layer of the OSI model?
+A. Layer 3 (Network)
+B. Layer 2 (Data Link)
+C. Layer 4 (Transport)
+D. Layer 7 (Application)
+ANSWER: B
+EXPLANATION: ARP resolves IP addresses to MAC addresses on the local segment, which is Layer 2.
+
+## Linux Fundamentals
+
+2. Which command lists listening ports together with the process that owns each one?
+A. \`ss -tulpn\`
+B. \`ps aux\`
+C. \`df -h\`
+D. \`uname -a\`
+ANSWER: A
+DIFFICULTY: easy
+
+3. Which of these are private (RFC 1918) addresses? Select all that apply.
+A. 10.250.1.9
+B. 172.32.0.10
+C. 192.168.100.5
+D. 8.8.8.8
+ANSWER: A, C
+POINTS: 2
+
+4. What does this command print?
+
+\`\`\`
+$ echo $((16 * 4))
+\`\`\`
+
+A. 20
+B. 64
+C. 164
+D. An error
+ANSWER: B
+
+# Section B: Scenarios
+
+=== SCENARIO: A web server compromise
+During an authorised test you obtain a shell as **www-data**. Your enumeration shows:
+
+\`\`\`
+$ sudo -l
+(ALL) NOPASSWD: /usr/bin/find
+
+$ ls -la /opt/backup.sh
+-rwxrwxrwx 1 root root 45 /opt/backup.sh
+\`\`\`
+=== QUESTIONS
+
+5. Which command turns the sudo permission into a root shell?
+A. \`find / -perm -4000 2>/dev/null\`
+B. \`sudo -l find\`
+C. \`sudo find / -exec /bin/bash \\; -quit\`
+D. \`find . -exec /bin/bash -p \\;\`
+ANSWER: C
+
+6. What is the correct fix for the writable script?
+A. \`chmod 777\` so cron can always read it
+B. Move it into /tmp
+C. Keep it owned by root and remove write access for everyone else
+D. Run the job less often
+ANSWER: C
+
+=== END SCENARIO
+
+# Section C: Written answers
+
+7. Explain, in your own words, why a WAF cannot stop an IDOR flaw.
+TYPE: essay
+POINTS: 5
+ANSWER:
+EXPLANATION: Look for: a WAF matches attack patterns; IDOR is valid-looking traffic; the fix is a server-side ownership check.
+`;

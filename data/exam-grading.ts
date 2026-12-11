@@ -30,6 +30,8 @@ export type GradingQueueItem = {
   answer: unknown;
   manualScore: number | null;
   feedback: string | null;
+  /** The scenario the question was asked about, so the marker can read it. */
+  passage: { title: string; body: string } | null;
   candidateName: string;
   candidateId: string;
 };
@@ -50,7 +52,17 @@ export async function getGradingQueue(examId: string): Promise<GradingQueueItem[
       question: { questionType: { notIn: AUTO_GRADED_TYPES } },
     },
     include: {
-      question: { select: { id: true, stem: true, questionType: true, points: true, sortOrder: true } },
+      question: {
+        select: {
+          id: true,
+          stem: true,
+          questionType: true,
+          points: true,
+          sortOrder: true,
+          passageTitle: true,
+          passageBody: true,
+        },
+      },
       attempt: { select: { id: true, userId: true, user: { select: { id: true, name: true } } } },
     },
     orderBy: [{ question: { sortOrder: "asc" } }, { attempt: { startedAt: "asc" } }],
@@ -61,6 +73,10 @@ export async function getGradingQueue(examId: string): Promise<GradingQueueItem[
     attemptId: r.attempt.id,
     questionId: r.question.id,
     stem: r.question.stem,
+    passage:
+      r.question.passageBody !== null
+        ? { title: r.question.passageTitle ?? "Scenario", body: r.question.passageBody }
+        : null,
     questionType: r.question.questionType,
     points: r.question.points,
     answer: r.answer,

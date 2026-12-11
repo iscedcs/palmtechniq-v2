@@ -180,13 +180,16 @@ export function ImportDialog({
     router.refresh();
   };
 
-  const downloadTemplate = async () => {
+  const downloadTemplate = async (kind: "csv" | "paper") => {
     const result = await getImportTemplate();
-    const blob = new Blob([result.csv], { type: "text/csv;charset=utf-8" });
+    const blob =
+      kind === "csv"
+        ? new Blob([result.csv], { type: "text/csv;charset=utf-8" })
+        : new Blob([result.paper], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "question-import-template.csv";
+    a.download = kind === "csv" ? "question-import-template.csv" : "exam-paper-template.txt";
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -214,8 +217,9 @@ export function ImportDialog({
             <Alert>
               <FileUp className="size-4" />
               <AlertDescription>
-                Paste your questions or upload a file. CSV, Moodle GIFT, Aiken and
-                plain lists are all understood — the format is detected for you.
+                Paste your questions or upload a file. The exam paper format (sections,
+                scenarios and code blocks, written like a printed exam), CSV, Moodle GIFT,
+                Aiken and plain lists are all understood. The format is detected for you.
               </AlertDescription>
             </Alert>
 
@@ -224,14 +228,18 @@ export function ImportDialog({
                 <Upload className="mr-2 size-4" />
                 Choose a file
               </Button>
-              <Button variant="ghost" onClick={downloadTemplate}>
+              <Button variant="ghost" onClick={() => downloadTemplate("paper")}>
                 <Download className="mr-2 size-4" />
-                Download CSV template
+                Exam paper template
+              </Button>
+              <Button variant="ghost" onClick={() => downloadTemplate("csv")}>
+                <Download className="mr-2 size-4" />
+                CSV template
               </Button>
               <input
                 ref={fileInput}
                 type="file"
-                accept=".csv,.txt,.gift,.aiken,text/csv,text/plain"
+                accept=".csv,.txt,.md,.gift,.aiken,text/csv,text/plain,text/markdown"
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
@@ -316,7 +324,14 @@ export function ImportDialog({
                     row.valid ? "border-emerald-500/30" : "border-amber-500/50 bg-amber-500/5",
                   )}>
                   <div className="mb-2 flex items-start justify-between gap-2">
-                    <span className="text-xs text-gray-400">Row {row.rowNumber}</span>
+                    <span className="flex flex-wrap items-center gap-2 text-xs text-gray-400">
+                      {format === "paper" ? `Line ${row.rowNumber}` : `Row ${row.rowNumber}`}
+                      {isPassage(row.question.passage) && (
+                        <Badge variant="outline" className="font-normal">
+                          Scenario: {row.question.passage.title}
+                        </Badge>
+                      )}
+                    </span>
                     {row.valid ? (
                       <Badge variant="outline" className="text-emerald-500">
                         ready
@@ -429,6 +444,10 @@ export function ImportDialog({
       </DialogContent>
     </Dialog>
   );
+}
+
+function isPassage(value: unknown): value is { key: string; title: string; body: string } {
+  return !!value && typeof value === "object" && "title" in value && "key" in value;
 }
 
 /**

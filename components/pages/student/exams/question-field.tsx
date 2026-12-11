@@ -12,6 +12,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { ExamRichText } from "@/components/shared/exam-rich-text";
 import { cn } from "@/lib/utils";
 
 /**
@@ -35,6 +36,33 @@ function asStringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.map((v) => String(v)) : [];
 }
 
+/**
+ * A–Z by position on screen. Options may be shuffled per candidate, so the
+ * letter is presentation only: the stored answer is always the option text.
+ */
+function letterFor(index: number): string {
+  return String.fromCharCode(65 + (index % 26));
+}
+
+const optionRow =
+  "group flex cursor-pointer items-start gap-3 rounded-lg border p-3 text-sm font-normal leading-relaxed transition-colors hover:bg-white/5 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring";
+
+function LetterChip({ letter, active, square }: { letter: string; active: boolean; square?: boolean }) {
+  return (
+    <span
+      aria-hidden
+      className={cn(
+        "flex size-7 shrink-0 items-center justify-center border font-mono text-xs font-semibold transition-colors",
+        square ? "rounded-md" : "rounded-full",
+        active
+          ? "border-primary bg-primary text-primary-foreground"
+          : "border-white/20 text-gray-400 group-hover:border-primary/60",
+      )}>
+      {letter}
+    </span>
+  );
+}
+
 export function QuestionField({
   questionId,
   questionType,
@@ -53,19 +81,21 @@ export function QuestionField({
           onValueChange={(v) => onChange(v)}
           disabled={disabled}
           className="space-y-2">
-          {choices.map((option, i) => (
-            <Label
-              key={`${questionId}-${i}`}
-              htmlFor={`${questionId}-${i}`}
-              className={cn(
-                "flex cursor-pointer items-center gap-3 rounded-lg border p-4 text-sm font-normal transition-colors",
-                "hover:bg-white/5",
-                String(answer) === option && "border-primary bg-primary/5",
-              )}>
-              <RadioGroupItem value={option} id={`${questionId}-${i}`} />
-              <span className="flex-1">{option}</span>
-            </Label>
-          ))}
+          {choices.map((option, i) => {
+            const active = String(answer) === option;
+            return (
+              <Label
+                key={`${questionId}-${i}`}
+                htmlFor={`${questionId}-${i}`}
+                className={cn(optionRow, active && "border-primary bg-primary/5")}>
+                <RadioGroupItem value={option} id={`${questionId}-${i}`} className="sr-only" />
+                <LetterChip letter={letterFor(i)} active={active} />
+                <ExamRichText inline className="min-w-0 flex-1 pt-1">
+                  {option}
+                </ExamRichText>
+              </Label>
+            );
+          })}
         </RadioGroup>
       );
 
@@ -103,15 +133,12 @@ export function QuestionField({
               <Label
                 key={`${questionId}-${i}`}
                 htmlFor={`${questionId}-${i}`}
-                className={cn(
-                  "flex cursor-pointer items-center gap-3 rounded-lg border p-4 text-sm font-normal transition-colors",
-                  "hover:bg-white/5",
-                  isChecked && "border-primary bg-primary/5",
-                )}>
+                className={cn(optionRow, isChecked && "border-primary bg-primary/5")}>
                 <Checkbox
                   id={`${questionId}-${i}`}
                   checked={isChecked}
                   disabled={disabled}
+                  className="sr-only"
                   onCheckedChange={(checked) =>
                     onChange(
                       checked
@@ -120,7 +147,10 @@ export function QuestionField({
                     )
                   }
                 />
-                <span className="flex-1">{option}</span>
+                <LetterChip letter={letterFor(i)} active={isChecked} square />
+                <ExamRichText inline className="min-w-0 flex-1 pt-1">
+                  {option}
+                </ExamRichText>
               </Label>
             );
           })}
