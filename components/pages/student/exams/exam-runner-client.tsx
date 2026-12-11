@@ -381,6 +381,8 @@ export function ExamRunnerClient({
             </p>
           </div>
 
+          <div className="flex items-center gap-3">
+          <MonitoredIndicator />
           <div
             className={cn(
               "rounded-lg border px-4 py-2 text-center tabular-nums",
@@ -395,6 +397,7 @@ export function ExamRunnerClient({
             <div className="text-[10px] uppercase tracking-wide text-gray-400">
               remaining
             </div>
+          </div>
           </div>
         </div>
 
@@ -673,5 +676,24 @@ function PassagePanel({
         </div>
       </div>
     </aside>
+  );
+}
+
+/**
+ * A steady reminder that the sitting is being watched. Deterrence is most of
+ * what integrity monitoring buys, and it only works if the candidate can see it.
+ */
+function MonitoredIndicator() {
+  return (
+    <div
+      className="flex items-center gap-2 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-500"
+      title="Your tutor can see when you leave this page, how long you are away, and when you paste text.">
+      <span className="relative flex size-2.5">
+        <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-500 opacity-75 motion-reduce:animate-none" />
+        <span className="relative inline-flex size-2.5 rounded-full bg-emerald-500" />
+      </span>
+      <span className="hidden sm:inline">Monitored</span>
+      <span className="sr-only sm:hidden">This exam is monitored</span>
+    </div>
   );
 }
