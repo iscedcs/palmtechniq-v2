@@ -166,7 +166,16 @@ export async function drawPaper(
 
     const total = section.questions.length;
     const take = Math.min(section.drawCount ?? total, total);
-    paper.push(...takeFromUnits(shuffle(units), take));
+    // Which questions are drawn is always random. The order they are shown in
+    // only is when the tutor turned on "Shuffle the question order"; otherwise
+    // the drawn questions keep the bank's order.
+    const drawn = takeFromUnits(shuffle(units), take);
+    if (shuffleQuestions) {
+      paper.push(...drawn);
+    } else {
+      const position = new Map(section.questions.map((q, i) => [q.id, i]));
+      paper.push(...drawn.sort((a, b) => position.get(a)! - position.get(b)!));
+    }
   }
 
   return paper;

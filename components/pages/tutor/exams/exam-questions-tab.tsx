@@ -222,7 +222,7 @@ export function ExamQuestionsTab({
                   )}>
                   {section.selectionMode === "RANDOM_DRAW"
                     ? section.drawCount
-                      ? `Each candidate answers ${section.drawCount}, drawn at random from ${
+                      ? `Each candidate answers ${section.drawCount}, drawn from ${
                           section.drawBank?.title ?? "a bank"
                         }`
                       : "Set how many questions each candidate should answer"
@@ -295,8 +295,10 @@ export function ExamQuestionsTab({
                   </div>
                 ) : (
                   <p className="rounded-lg border border-dashed p-4 text-sm text-gray-400">
-                    Every candidate gets a different set drawn from the bank when they
-                    start. The exact pool is frozen at publish.
+                    Questions are picked from the bank when each candidate starts, and
+                    they appear in the bank&apos;s order unless &quot;Shuffle the question
+                    order&quot; is on. Drawing every question gives everyone the same
+                    paper. The exact pool is frozen at publish.
                   </p>
                 )}
 
