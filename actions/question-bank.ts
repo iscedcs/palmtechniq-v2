@@ -3,7 +3,7 @@
 import { auth } from "@/auth";
 import { db } from "@/lib/db";
 import type { ImportFormat, ParsedQuestion } from "@/lib/exam/import/parsers";
-import { CSV_TEMPLATE } from "@/lib/exam/import/parsers";
+import { CSV_TEMPLATE, PAPER_TEMPLATE } from "@/lib/exam/import/parsers";
 import {
   commitImport,
   exportBankAsCsv,
@@ -370,5 +370,5 @@ export async function exportBank(bankId: string) {
 
 /** The importable template, offered as a download. */
 export async function getImportTemplate() {
-  return { success: true, csv: CSV_TEMPLATE };
+  return { success: true, csv: CSV_TEMPLATE, paper: PAPER_TEMPLATE };
 }

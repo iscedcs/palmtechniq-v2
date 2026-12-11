@@ -9,6 +9,7 @@ import {
   updateSection,
   type QuestionInput,
 } from "@/actions/exam-authoring";
+import { examPlainText } from "@/components/shared/exam-rich-text";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -418,7 +419,7 @@ export function ExamQuestionsTab({
                           {question.points} pt
                         </span>
                       </div>
-                      <p className="truncate text-sm">{question.stem}</p>
+                      <p className="truncate text-sm">{examPlainText(question.stem)}</p>
                     </div>
 
                     {editable && (

@@ -1,6 +1,6 @@
 import type { DocPage, DocSection } from "./types";
 
-export const DOC_VERSION = "2026.11.24";
+export const DOC_VERSION = "2026.12.11";
 
 export const docSections: DocSection[] = [
   // ─── GETTING STARTED ─────────────────────────────────────
@@ -921,7 +921,7 @@ would let either override the other.
         description:
           "Proctored exams, question banks, auto-grading and live invigilation.",
         audience: "all",
-        lastUpdated: "2026-10-15",
+        lastUpdated: "2026-12-11",
         content: `
 # Exam Center
 
@@ -935,6 +935,14 @@ Build reusable banks at **/tutor/question-banks**, or import them. The import
 wizard accepts spreadsheet uploads and is tolerant of how people actually
 write: it recognises the type labels tutors use in practice, not only the
 canonical ones, and reads real answer-key columns.
+
+The **exam paper format** (download the template from the import dialog) lets a
+tutor write an exam the way it would be printed: \`# Section\` and \`## Topic\`
+headings, numbered questions with \`A.\`–\`D.\` options and an \`ANSWER:\` line, code
+and logs in \`\`\` fences, and shared scenarios between \`=== SCENARIO: title\` and
+\`=== QUESTIONS\`. Stems, options and scenarios render as markdown. A scenario is
+stored once as a passage; its questions are drawn, shuffled and shown together,
+with the scenario pinned beside them on wide screens.
 
 ### Authoring an exam
 Compose from a bank or write questions directly. Sections can **draw** a number

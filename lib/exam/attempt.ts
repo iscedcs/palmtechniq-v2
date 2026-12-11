@@ -91,11 +91,52 @@ function shuffle<T>(items: T[]): T[] {
 }
 
 /**
+ * Split a section's questions into units: a scenario's questions form one unit
+ * (in their authored order), every other question is a unit of its own.
+ */
+export function toUnits(questions: { id: string; passageKey: string | null }[]): string[][] {
+  const units: string[][] = [];
+  const byPassage = new Map<string, string[]>();
+  for (const q of questions) {
+    if (!q.passageKey) {
+      units.push([q.id]);
+      continue;
+    }
+    let unit = byPassage.get(q.passageKey);
+    if (!unit) {
+      unit = [];
+      byPassage.set(q.passageKey, unit);
+      units.push(unit);
+    }
+    unit.push(q.id);
+  }
+  return units;
+}
+
+/**
+ * Take `count` questions from shuffled units. Whole units are taken while they
+ * fit; once one would overshoot, only its first questions are taken, so the
+ * paper is always exactly `count` long and a scenario's questions are never
+ * scattered or reordered.
+ */
+export function takeFromUnits(units: string[][], count: number): string[] {
+  const out: string[] = [];
+  for (const unit of units) {
+    if (out.length >= count) break;
+    out.push(...unit.slice(0, count - out.length));
+  }
+  return out;
+}
+
+/**
  * Build this candidate's paper: the ordered question ids they will answer.
  *
  * FIXED sections contribute every question. RANDOM_DRAW sections contribute a
  * random `drawCount` from the pool that publish snapshotted — which is how two
  * candidates sit different papers cut from identical, frozen material.
+ *
+ * Shuffling and drawing work on units, so a scenario's questions always stay
+ * together and in order beneath it.
  */
 export async function drawPaper(
   client: AnyClient,
@@ -105,21 +146,27 @@ export async function drawPaper(
   const sections = await client.examSection.findMany({
     where: { examId },
     orderBy: { sortOrder: "asc" },
-    include: { questions: { orderBy: { sortOrder: "asc" }, select: { id: true } } },
+    include: {
+      questions: {
+        orderBy: { sortOrder: "asc" },
+        select: { id: true, passageKey: true },
+      },
+    },
   });
 
   const paper: string[] = [];
 
   for (const section of sections) {
-    const ids = section.questions.map((q) => q.id);
+    const units = toUnits(section.questions);
 
     if (section.selectionMode === "FIXED") {
-      paper.push(...(shuffleQuestions ? shuffle(ids) : ids));
+      paper.push(...(shuffleQuestions ? shuffle(units) : units).flat());
       continue;
     }
 
-    const take = Math.min(section.drawCount ?? ids.length, ids.length);
-    paper.push(...shuffle(ids).slice(0, take));
+    const total = section.questions.length;
+    const take = Math.min(section.drawCount ?? total, total);
+    paper.push(...takeFromUnits(shuffle(units), take));
   }
 
   return paper;
@@ -386,6 +433,8 @@ export type PaperQuestion = {
   mediaUrls: string[];
   answer: unknown;
   isFlagged: boolean;
+  section: { id: string; title: string; instructions: string | null };
+  passage: { key: string; title: string; body: string } | null;
 };
 
 /**
@@ -429,6 +478,10 @@ export async function getAttemptPaper(
       options: true,
       points: true,
       mediaUrls: true,
+      passageKey: true,
+      passageTitle: true,
+      passageBody: true,
+      section: { select: { id: true, title: true, instructions: true } },
     },
   });
 
@@ -465,6 +518,11 @@ export async function getAttemptPaper(
         mediaUrls: q.mediaUrls,
         answer: saved?.answer ?? null,
         isFlagged: saved?.isFlagged ?? false,
+        section: q.section,
+        passage:
+          q.passageKey && q.passageBody
+            ? { key: q.passageKey, title: q.passageTitle ?? "Scenario", body: q.passageBody }
+            : null,
       },
     ];
   });

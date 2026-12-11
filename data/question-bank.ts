@@ -66,8 +66,13 @@ export async function getBankDetail(bankId: string) {
       },
       questions: {
         where: { isArchived: false },
-        orderBy: { createdAt: "desc" },
-        include: { _count: { select: { examUses: true } } },
+        // Newest import first, but each import in its authored order, so a
+        // scenario's questions read top to bottom.
+        orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+        include: {
+          _count: { select: { examUses: true } },
+          passage: { select: { id: true, title: true } },
+        },
       },
       _count: { select: { questions: true } },
     },
@@ -115,6 +120,7 @@ export async function getBankDetail(bankId: string) {
       version: q.version,
       usedInExams: q._count.examUses,
       importBatchId: q.importBatchId,
+      passage: q.passage,
     })),
     shares: bank.shares.map((s) => ({
       id: s.id,

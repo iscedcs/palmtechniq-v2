@@ -395,7 +395,10 @@ async function refreshFixedSection(
     .filter((id): id is string => !!id);
 
   if (sourceIds.length > 0) {
-    const sources = await tx.bankQuestion.findMany({ where: { id: { in: sourceIds } } });
+    const sources = await tx.bankQuestion.findMany({
+      where: { id: { in: sourceIds } },
+      include: { passage: true },
+    });
     const byId = new Map(sources.map((s) => [s.id, s]));
 
     for (const q of questions) {
@@ -414,12 +417,43 @@ async function refreshFixedSection(
           explanation: source.explanation,
           mediaUrls: source.mediaUrls,
           sourceVersion: source.version,
+          ...passageSnapshot(source.passage),
         },
       });
     }
   }
 
   return questions.reduce((sum, q) => sum + q.points, 0);
+}
+
+/** The frozen copy of a question's shared passage, or explicit nulls. */
+function passageSnapshot(
+  passage: { id: string; title: string; body: string } | null,
+): { passageKey: string | null; passageTitle: string | null; passageBody: string | null } {
+  return passage
+    ? { passageKey: passage.id, passageTitle: passage.title, passageBody: passage.body }
+    : { passageKey: null, passageTitle: null, passageBody: null };
+}
+
+/**
+ * Pull every question of a passage up beside the first one, keeping their
+ * relative order, so a scenario's questions sit together in the snapshot.
+ */
+function groupByPassage<T extends { passageId: string | null }>(questions: T[]): T[] {
+  const groups = new Map<string, T[]>();
+  const order: (T | string)[] = [];
+  for (const q of questions) {
+    if (!q.passageId) {
+      order.push(q);
+      continue;
+    }
+    if (!groups.has(q.passageId)) {
+      groups.set(q.passageId, []);
+      order.push(q.passageId);
+    }
+    groups.get(q.passageId)!.push(q);
+  }
+  return order.flatMap((entry) => (typeof entry === "string" ? groups.get(entry)! : [entry]));
 }
 
 /**
@@ -446,10 +480,14 @@ async function snapshotDrawPool(
   // can be pointing at these rows.
   await tx.examQuestion.deleteMany({ where: { sectionId: section.id } });
 
-  const pool = await tx.bankQuestion.findMany({
+  const found = await tx.bankQuestion.findMany({
     where: buildDrawFilter(section),
-    orderBy: { createdAt: "asc" },
+    // id breaks ties: an import writes its rows in one statement, so they share
+    // a createdAt, and cuids keep their insertion order.
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    include: { passage: true },
   });
+  const pool = groupByPassage(found);
 
   const pointsEach = section.drawPoints ?? 1;
 
@@ -467,6 +505,7 @@ async function snapshotDrawPool(
       explanation: q.explanation,
       points: pointsEach,
       mediaUrls: q.mediaUrls,
+      ...passageSnapshot(q.passage),
     })),
   });
 

@@ -3,6 +3,7 @@
 import { gradeResponse, overrideGrade, releaseResults } from "@/actions/exam-grading";
 import type { ExamResultRow, GradingQueueItem } from "@/data/exam-grading";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { ExamRichText, examPlainText } from "@/components/shared/exam-rich-text";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -249,7 +250,15 @@ export function ExamGradingClient({
                         {group[0].points} points · {group.length} answer
                         {group.length === 1 ? "" : "s"}
                       </Badge>
-                      <p className="whitespace-pre-wrap font-medium">{group[0].stem}</p>
+                      {group[0].passage && (
+                        <details className="mb-3 rounded-lg border border-primary/30 bg-primary/[0.04] px-3 py-2 text-sm">
+                          <summary className="cursor-pointer text-primary">
+                            Scenario: {group[0].passage.title}
+                          </summary>
+                          <ExamRichText className="mt-2">{group[0].passage.body}</ExamRichText>
+                        </details>
+                      )}
+                      <ExamRichText className="font-medium">{group[0].stem}</ExamRichText>
                     </div>
 
                     <div className="space-y-4">
@@ -437,7 +446,7 @@ export function ExamGradingClient({
                     <li key={item.id}>
                       <div className="mb-1 flex items-start justify-between gap-3">
                         <p className="text-sm">
-                          <span className="text-gray-400">{i + 1}.</span> {item.stem}
+                          <span className="text-gray-400">{i + 1}.</span> {examPlainText(item.stem)}
                         </p>
                         <span className="shrink-0 text-sm tabular-nums text-gray-400">
                           {item.correctRate.toFixed(0)}%

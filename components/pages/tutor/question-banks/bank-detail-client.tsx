@@ -8,6 +8,7 @@ import {
   undoQuestionImport,
 } from "@/actions/question-bank";
 import type { BankDetail } from "@/data/question-bank";
+import { ExamRichText } from "@/components/shared/exam-rich-text";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -22,7 +23,7 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
-import { Download, Trash2, Undo2, Upload, UserPlus, X } from "lucide-react";
+import { Download, FileText, Trash2, Undo2, Upload, UserPlus, X } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
@@ -237,7 +238,13 @@ export function BankDetailClient({ bank }: { bank: BankDetail }) {
                       </Button>
                     )}
                   </div>
-                  <p className="text-sm">{q.stem}</p>
+                  {q.passage && (
+                    <p className="mb-1 flex items-center gap-1 text-xs text-primary">
+                      <FileText className="size-3" />
+                      Scenario: {q.passage.title}
+                    </p>
+                  )}
+                  <ExamRichText className="text-sm [&_pre]:max-h-40">{q.stem}</ExamRichText>
                 </li>
               ))}
             </ul>

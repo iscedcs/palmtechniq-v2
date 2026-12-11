@@ -21,9 +21,11 @@ import {
 import {
   CSV_TEMPLATE,
   detectFormat,
+  PAPER_TEMPLATE,
   parseDelimited,
   parseQuestions,
 } from "@/lib/exam/import/parsers";
+import { takeFromUnits, toUnits } from "@/lib/exam/attempt";
 import type { PrismaClient } from "@prisma/client";
 import { randomUUID } from "crypto";
 
@@ -362,10 +364,90 @@ async function verifyDatabase() {
   }
 }
 
+
+function verifyPaperFormat() {
+  console.log("\nExam paper format");
+
+  const template = previewImport(PAPER_TEMPLATE);
+  check("the paper template is detected as a paper", template.format === "paper", template.format);
+  check(
+    "the paper template parses cleanly",
+    template.invalidRows === 0,
+    JSON.stringify(template.rows.filter((r) => !r.valid).map((r) => [r.rowNumber, r.errors])),
+  );
+  check("the paper template yields seven questions", template.totalRows === 7, `got ${template.totalRows}`);
+
+  const [osi, , multi, code, scenarioA, scenarioB, essay] = template.rows.map((r) => r.question);
+  check("sections and topics become tags", osi.topics?.join("|") === "Section A: Multiple choice|The OSI Model", osi.topics?.join("|"));
+  check("the explanation is kept", !!osi.explanation?.startsWith("ARP resolves"));
+  check("ANSWER: A, C is a multi-select", multi.questionType === "MULTI_SELECT" && (multi.correctAnswer as string[]).length === 2);
+  check("POINTS: is read", multi.points === 2);
+  check("a fenced block stays in the stem", !!code.stem?.includes("```\n$ echo"), code.stem);
+  check("scenario questions share one passage", !!scenarioA.passage && scenarioA.passage.key === scenarioB.passage?.key);
+  check("the scenario keeps its code fence", !!scenarioA.passage?.body.includes("```\n$ sudo -l"));
+  check("questions after END SCENARIO have none", essay.passage === null);
+  check("a backslash in a code option survives", (scenarioA.options as string[])[2].includes("\\;"), String((scenarioA.options as string[])[2]));
+  check("TYPE: essay with an empty ANSWER is an essay", essay.questionType === "ESSAY" && template.rows[6].valid);
+
+  const tricky = parseQuestions(
+    [
+      "12. What does this log show?",
+      "```",
+      "A. not an option, a log line",
+      "ANSWER: also not a directive",
+      "```",
+      "A. Brute force",
+      "B. A long option that the PDF wrapped",
+      "onto a second line",
+      "ANSWER: B",
+    ].join("\n"),
+  );
+  const t = tricky.rows[0]?.question;
+  check("lines inside a fence are never options or directives", tricky.rows.length === 1 && (t?.options as string[])?.length === 2, JSON.stringify(t?.options));
+  check("the question number is stripped", !!t?.stem?.startsWith("What does"));
+  check("a wrapped option is joined", (t?.options as string[])?.[1] === "A long option that the PDF wrapped onto a second line");
+
+  check("plain Aiken is still Aiken", detectFormat("Q?\nA. x\nB. y\nANSWER: A") === "aiken");
+
+  console.log("\nScenario-aware drawing");
+
+  const pool = [
+    { id: "s1", passageKey: null },
+    { id: "a1", passageKey: "A" },
+    { id: "a2", passageKey: "A" },
+    { id: "a3", passageKey: "A" },
+    { id: "s2", passageKey: null },
+    { id: "b1", passageKey: "B" },
+    { id: "b2", passageKey: "B" },
+  ];
+  const units = toUnits(pool);
+  check("a scenario is one unit", units.length === 4 && units[1].join() === "a1,a2,a3", JSON.stringify(units));
+
+  let alwaysExact = true;
+  let alwaysTogether = true;
+  for (let n = 0; n < 300; n++) {
+    const shuffled = [...units].sort(() => Math.random() - 0.5);
+    const count = 1 + (n % pool.length);
+    const paper = takeFromUnits(shuffled, count);
+    if (paper.length !== count) alwaysExact = false;
+    for (const key of ["a", "b"]) {
+      const at = paper.map((id, i) => (id.startsWith(key) ? i : -1)).filter((i) => i >= 0);
+      const ids = paper.filter((id) => id.startsWith(key));
+      const contiguous = at.every((pos, i) => i === 0 || pos === at[i - 1] + 1);
+      const ordered = ids.every((id, i) => id === `${key}${i + 1}`);
+      if (!contiguous || !ordered) alwaysTogether = false;
+    }
+  }
+  check("a draw is always exactly the requested size", alwaysExact);
+  check("a scenario's questions stay together and in order", alwaysTogether);
+}
+
 async function main() {
   console.log(`\nExam import verification (run ${RUN})\n`);
   verifyParsers();
-  await verifyDatabase();
+  verifyPaperFormat();
+  // The parsing checks need no database; set this to run only them.
+  if (!process.env.EXAM_VERIFY_SKIP_DB) await verifyDatabase();
   console.log(`\n${passed} passed, ${failed} failed\n`);
   if (failed > 0) process.exitCode = 1;
 }

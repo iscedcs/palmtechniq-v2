@@ -58,6 +58,19 @@ export function validateQuestion(q: Partial<ParsedQuestion>): string[] {
   if (!q.stem?.trim()) errors.push("No question text");
   if (q.stem && q.stem.trim().length > 5000) errors.push("Question text is too long");
 
+  if (q.passage) {
+    const p = q.passage;
+    if (typeof p.key !== "string" || !p.key || typeof p.title !== "string" || typeof p.body !== "string") {
+      errors.push("Scenario is malformed");
+    } else if (!p.body.trim()) {
+      errors.push(`Scenario "${p.title}" has no text`);
+    } else if (p.title.length > 200) {
+      errors.push("Scenario title is too long");
+    } else if (p.body.length > 20000) {
+      errors.push(`Scenario "${p.title}" is too long`);
+    }
+  }
+
   const type = q.questionType;
   if (!type) {
     errors.push("No question type");
@@ -190,17 +203,20 @@ export async function commitImport(
   }
 
   // Don't re-import questions the bank already has, so running the same file
-  // twice does not double the bank.
+  // twice does not double the bank. The scenario is part of a question's
+  // identity: two scenarios may well both ask "What is the right first fix?".
   const existing = await client.bankQuestion.findMany({
     where: { bankId, isArchived: false },
-    select: { stem: true },
+    select: { stem: true, passage: { select: { title: true } } },
   });
-  const seen = new Set(existing.map((q) => q.stem.trim().toLowerCase()));
+  const identity = (stem: string, passageTitle?: string | null) =>
+    `${(passageTitle ?? "").trim().toLowerCase()}\u0000${stem.trim().toLowerCase()}`;
+  const seen = new Set(existing.map((q) => identity(q.stem, q.passage?.title)));
 
   const fresh: Partial<ParsedQuestion>[] = [];
   let duplicates = 0;
   for (const row of accepted) {
-    const key = (row.stem ?? "").trim().toLowerCase();
+    const key = identity(row.stem ?? "", row.passage?.title);
     if (seen.has(key)) {
       duplicates++;
       continue;
@@ -225,11 +241,35 @@ export async function commitImport(
       select: { id: true },
     });
 
+    // One passage row per scenario in this import. A scenario identical to one
+    // the bank already holds (same title and text) is reused, so re-importing
+    // a paper with one new question does not fork its scenario.
+    const passageIds = new Map<string, string>();
+    const incoming = new Map<string, NonNullable<ParsedQuestion["passage"]>>();
+    for (const q of fresh) if (q.passage) incoming.set(q.passage.key, q.passage);
+
+    if (incoming.size > 0) {
+      const current = await tx.questionPassage.findMany({
+        where: { bankId },
+        select: { id: true, title: true, body: true },
+      });
+      for (const [key, p] of incoming) {
+        const title = p.title.trim();
+        const body = p.body.replace(/\s+$/, "");
+        const match = current.find((c) => c.title === title && c.body === body);
+        const id =
+          match?.id ??
+          (await tx.questionPassage.create({ data: { bankId, title, body }, select: { id: true } })).id;
+        passageIds.set(key, id);
+      }
+    }
+
     if (fresh.length > 0) {
       await tx.bankQuestion.createMany({
         data: fresh.map((q) => ({
           bankId,
           importBatchId: batch.id,
+          passageId: q.passage ? (passageIds.get(q.passage.key) ?? null) : null,
           stem: (q.stem ?? "").trim(),
           questionType: (q.questionType ?? "MULTIPLE_CHOICE") as QuestionType,
           options: (q.options ?? Prisma.DbNull) as Prisma.InputJsonValue,
@@ -268,7 +308,7 @@ export async function rollbackImport(
 ): Promise<{ ok: false; error: string } | { ok: true; removed: number; kept: number }> {
   const batch = await client.questionImportBatch.findUnique({
     where: { id: batchId },
-    select: { id: true },
+    select: { id: true, bankId: true },
   });
   if (!batch) return { ok: false, error: "Import not found" };
 
@@ -282,6 +322,10 @@ export async function rollbackImport(
 
   if (removable.length > 0) {
     await client.bankQuestion.deleteMany({ where: { id: { in: removable } } });
+    // Scenarios the import brought in and nothing now uses.
+    await client.questionPassage.deleteMany({
+      where: { bankId: batch.bankId, questions: { none: {} } },
+    });
   }
 
   return { ok: true, removed: removable.length, kept };

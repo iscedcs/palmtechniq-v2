@@ -2445,6 +2445,7 @@ model QuestionBank {
   owner        Tutor               @relation(fields: [ownerId], references: [id], onDelete: Cascade)
   course       Course?             @relation(fields: [courseId], references: [id], onDelete: SetNull)
   questions    BankQuestion[]
+  passages     QuestionPassage[]
   shares       QuestionBankShare[]
   drawSections ExamSection[]
 
@@ -2481,6 +2482,9 @@ model BankQuestion {
   difficulty    QuestionDifficulty @default(MEDIUM)
   topics        String[]
   mediaUrls     String[]
+  // A shared scenario/passage this question belongs to. Questions sharing a
+  // passage are drawn, shuffled and shown together.
+  passageId     String?
   // Bumped on every edit. Snapshots record the version they were taken from so a
   // past exam can always be traced back to the exact wording it used.
   version       Int                @default(1)
@@ -2492,6 +2496,7 @@ model BankQuestion {
   updatedAt     DateTime           @updatedAt
 
   bank        QuestionBank         @relation(fields: [bankId], references: [id], onDelete: Cascade)
+  passage     QuestionPassage?     @relation(fields: [passageId], references: [id], onDelete: SetNull)
   createdBy   User?                @relation("BankQuestionAuthor", fields: [createdById], references: [id], onDelete: SetNull)
   importBatch QuestionImportBatch? @relation(fields: [importBatchId], references: [id], onDelete: SetNull)
   examUses    ExamQuestion[]
@@ -2499,7 +2504,26 @@ model BankQuestion {
   @@index([bankId, isArchived])
   @@index([bankId, difficulty])
   @@index([importBatchId])
+  @@index([passageId])
   @@map("bank_questions")
+}
+
+// A shared stimulus: the scenario, case study or log excerpt that several
+// questions are asked about. The body is markdown, so code and logs keep their
+// layout. Exams freeze a copy onto ExamQuestion at publish, like the stem.
+model QuestionPassage {
+  id        String   @id @default(cuid())
+  bankId    String
+  title     String
+  body      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  bank      QuestionBank   @relation(fields: [bankId], references: [id], onDelete: Cascade)
+  questions BankQuestion[]
+
+  @@index([bankId])
+  @@map("question_passages")
 }
 
 // One row per import run, so a bad import can be reviewed or rolled back wholesale.
@@ -2649,6 +2673,13 @@ model ExamQuestion {
   explanation   String?
   points        Float        @default(1)
   mediaUrls     String[]
+
+  // Frozen copy of the shared passage, if any. `passageKey` groups the
+  // questions that share it (the source passage id); it is not a foreign key,
+  // so deleting the bank passage never alters a published paper.
+  passageKey   String?
+  passageTitle String?
+  passageBody  String?
 
   createdAt DateTime @default(now())
 
