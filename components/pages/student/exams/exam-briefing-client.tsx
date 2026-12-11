@@ -250,6 +250,21 @@ export function ExamBriefingClient({
                 </Alert>
               )}
 
+              <div className="flex items-start gap-3 rounded-lg border border-emerald-500/40 bg-emerald-500/5 p-3">
+                <span className="relative mt-1 flex size-2.5 shrink-0">
+                  <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-500 opacity-75 motion-reduce:animate-none" />
+                  <span className="relative inline-flex size-2.5 rounded-full bg-emerald-500" />
+                </span>
+                <div className="space-y-1 text-sm">
+                  <p className="font-medium text-emerald-500">This exam is monitored</p>
+                  <p className="text-gray-400">
+                    From the moment you start, your tutor can see when you leave
+                    this page, how long you are away, and when you paste text in.
+                    Stay on this page until you submit.
+                  </p>
+                </div>
+              </div>
+
               {briefing.requiresAccessCode && (
                 <div className="space-y-1.5">
                   <Label htmlFor="access-code">Access code</Label>
