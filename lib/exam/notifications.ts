@@ -5,6 +5,7 @@ import ExamNotification, {
   type ExamEmailVariant,
 } from "@/lib/email-templates/exam-notification";
 import { notify } from "@/lib/notify";
+import { timezoneLabel } from "@/lib/exam/timezone";
 import type { PrismaClient } from "@prisma/client";
 import { Resend } from "resend";
 
@@ -58,11 +59,14 @@ function appUrl(path: string): string {
 function formatWhen(date: Date | null | undefined, timezone: string): string | null {
   if (!date) return null;
   try {
-    return new Intl.DateTimeFormat("en-GB", {
+    // Name the zone: a student reading "10:00" in another country must know
+    // whose 10:00 it is.
+    const when = new Intl.DateTimeFormat("en-GB", {
       dateStyle: "full",
       timeStyle: "short",
       timeZone: timezone,
     }).format(date);
+    return `${when} (${timezoneLabel(timezone)})`;
   } catch {
     // An invalid stored timezone must not stop the email going out.
     return date.toUTCString();
@@ -306,6 +310,88 @@ export async function resendExamEmails(
   return {
     attempted: recipients.length,
     sent: 0,
+    emailsSent: emails.delivered.length,
+    emailsFailed: emails.failed,
+    emailError: emails.error,
+    skipped: 0,
+  };
+}
+
+// ─── Rescheduled ─────────────────────────────────────────────────────────────
+
+/**
+ * Tell everyone on the roster that the exam's time changed.
+ *
+ * Unlike the scheduled notice this is not deduplicated: every reschedule is
+ * news, and the old time in their inbox is now wrong.
+ */
+export async function notifyExamRescheduled(
+  examId: string,
+  client: PrismaClient = defaultClient,
+): Promise<NotifyReport> {
+  const exam = await client.exam.findUnique({
+    where: { id: examId },
+    include: { course: { select: { title: true } } },
+  });
+  if (!exam) {
+    return { attempted: 0, sent: 0, emailsSent: 0, emailsFailed: 0, skipped: 0, reason: "Exam not found" };
+  }
+
+  const candidates = await client.examCandidate.findMany({
+    where: { examId, excludedAt: null },
+    include: { user: { select: { id: true, email: true, name: true } } },
+  });
+
+  const recipients: Recipient[] = candidates.map((c) => ({
+    candidateId: c.id,
+    userId: c.user.id,
+    email: c.user.email,
+    name: c.user.name,
+  }));
+
+  if (recipients.length === 0) {
+    return { attempted: 0, sent: 0, emailsSent: 0, emailsFailed: 0, skipped: 0, reason: "Nobody on the roster" };
+  }
+
+  const questionCount = await client.examQuestion.count({ where: { examId } });
+  const url = appUrl(`/student/exams/${examId}`);
+  const opens = formatWhen(exam.opensAt, exam.timezone);
+
+  const emails = await sendEmails(
+    recipients,
+    () => `New time for your exam: ${exam.title}`,
+    () => ({
+      examTitle: exam.title,
+      courseTitle: exam.course?.title ?? null,
+      opensAt: opens,
+      closesAt: formatWhen(exam.closesAt, exam.timezone),
+      durationMinutes: exam.durationMinutes,
+      questionCount,
+      examUrl: url,
+    }),
+    "RESCHEDULED",
+  );
+
+  await Promise.all(
+    recipients.map((r) =>
+      notifyInApp(
+        r.userId,
+        "Your exam time has changed",
+        `${exam.title}${opens ? ` now opens ${opens}` : ""}`,
+        url,
+      ),
+    ),
+  );
+
+  // Anyone who had not been told at all has now been told.
+  await client.examCandidate.updateMany({
+    where: { id: { in: recipients.map((r) => r.candidateId) }, notifiedAt: null },
+    data: { notifiedAt: new Date() },
+  });
+
+  return {
+    attempted: recipients.length,
+    sent: recipients.length,
     emailsSent: emails.delivered.length,
     emailsFailed: emails.failed,
     emailError: emails.error,

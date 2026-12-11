@@ -2,9 +2,21 @@
 
 import { auth } from "@/auth";
 import { db } from "@/lib/db";
-import { notifyExamScheduled } from "@/lib/exam/notifications";
-import { createExamSchema, examSectionSchema, updateExamSchema } from "@/schemas/exam";
-import { ExamStatus, Prisma, type PrismaClient } from "@prisma/client";
+import { notifyExamRescheduled, notifyExamScheduled } from "@/lib/exam/notifications";
+import { isValidTimezone } from "@/lib/exam/timezone";
+import {
+  createExamSchema,
+  examScheduleSchema,
+  examSectionSchema,
+  updateExamSchema,
+} from "@/schemas/exam";
+import {
+  ExamAttemptStatus,
+  ExamCandidateStatus,
+  ExamStatus,
+  Prisma,
+  type PrismaClient,
+} from "@prisma/client";
 import { revalidatePath } from "next/cache";
 
 /**
@@ -137,6 +149,106 @@ export async function updateExam(examId: string, input: unknown) {
 
   revalidateExam(examId);
   return { success: true };
+}
+
+/**
+ * Move a published exam to a new time and tell every candidate.
+ *
+ * The questions and roster stay as they are; only the window moves. Refused
+ * while anyone is mid-attempt, because their deadline was set from the old
+ * window. A closed exam can be reopened this way (for a sitting that was
+ * scheduled at the wrong time and missed), but not once marking has begun.
+ */
+export async function rescheduleExam(examId: string, input: unknown) {
+  const guard = await requireEditableExam(examId, { draftOnly: false });
+  if (!guard.ok) return { error: guard.error };
+
+  const movable: ExamStatus[] = [ExamStatus.SCHEDULED, ExamStatus.LIVE, ExamStatus.CLOSED];
+  if (guard.status === ExamStatus.DRAFT) {
+    return { error: "This exam is still a draft. Save the new time instead." };
+  }
+  if (!movable.includes(guard.status)) {
+    return { error: "Marking has started on this exam, so it can no longer be rescheduled" };
+  }
+
+  const parsed = examScheduleSchema.safeParse(input);
+  if (!parsed.success) {
+    return { error: parsed.error.issues[0]?.message ?? "Check the new time and try again" };
+  }
+  const { opensAt, closesAt, durationMinutes, timezone } = parsed.data;
+
+  if (!isValidTimezone(timezone)) return { error: "Choose a valid timezone" };
+
+  const now = new Date();
+  if (closesAt <= now) return { error: "The new closing time has already passed" };
+
+  const current = await prisma.exam.findUniqueOrThrow({
+    where: { id: examId },
+    select: { opensAt: true, closesAt: true, durationMinutes: true, timezone: true },
+  });
+  const unchanged =
+    current.opensAt?.getTime() === opensAt.getTime() &&
+    current.closesAt?.getTime() === closesAt.getTime() &&
+    current.durationMinutes === durationMinutes;
+  if (unchanged) {
+    if (current.timezone !== timezone) {
+      await prisma.exam.update({ where: { id: examId }, data: { timezone } });
+      revalidateExam(examId);
+      return { success: true, notified: null };
+    }
+    return { error: "That is the time the exam already has" };
+  }
+
+  const running = await prisma.examAttempt.count({
+    where: { examId, status: ExamAttemptStatus.IN_PROGRESS, isPractice: false },
+  });
+  if (running > 0) {
+    return {
+      error: `${running} candidate${running === 1 ? " is" : "s are"} sitting this exam right now. Wait until they finish before moving it.`,
+    };
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.exam.update({
+      where: { id: examId },
+      data: {
+        opensAt,
+        closesAt,
+        durationMinutes,
+        timezone,
+        // Reopen a closed exam; take a live one back to scheduled if it now
+        // opens later. A live exam that is still open stays live.
+        ...(guard.status === ExamStatus.CLOSED || opensAt > now
+          ? { status: ExamStatus.SCHEDULED, closedAt: null }
+          : {}),
+      },
+    });
+
+    await tx.examCandidate.updateMany({
+      where: { examId },
+      // The reminder for the old time is meaningless; send one for the new time.
+      data: { reminderSentAt: null },
+    });
+
+    // No-shows from a sitting held at the wrong time get their chance back.
+    await tx.examCandidate.updateMany({
+      where: { examId, status: ExamCandidateStatus.MISSED, attempts: { none: {} } },
+      data: { status: ExamCandidateStatus.INVITED },
+    });
+  });
+
+  // Sending never undoes the reschedule; the report says what went out.
+  let notified: Awaited<ReturnType<typeof notifyExamRescheduled>> | null = null;
+  try {
+    notified = await notifyExamRescheduled(examId, prisma);
+  } catch (error) {
+    console.error("[rescheduleExam] notify failed:", error);
+  }
+
+  revalidateExam(examId);
+  revalidatePath("/student/exams");
+  revalidatePath(`/student/exams/${examId}`);
+  return { success: true, notified };
 }
 
 export async function deleteExam(examId: string) {

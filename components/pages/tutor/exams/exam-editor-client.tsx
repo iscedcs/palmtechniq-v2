@@ -5,7 +5,7 @@ import {
   publishExam,
   resendExamNotifications,
 } from "@/actions/exam";
-import { updateExam } from "@/actions/exam-authoring";
+import { rescheduleExam, updateExam } from "@/actions/exam-authoring";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -23,6 +23,13 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import type { TutorExamDetail } from "@/data/tutor-exam";
+import {
+  DEFAULT_EXAM_TIMEZONE,
+  EXAM_TIMEZONES,
+  fromZonedInput,
+  timezoneLabel,
+  toZonedInput,
+} from "@/lib/exam/timezone";
 import { cn } from "@/lib/utils";
 import {
   AlertCircle,
@@ -30,6 +37,7 @@ import {
   ClipboardCheck,
   Loader2,
   Mail,
+  CalendarClock,
   MonitorDot,
   Rocket,
 } from "lucide-react";
@@ -131,16 +139,6 @@ function ScheduleFit({
   );
 }
 
-/** Datetime-local wants "YYYY-MM-DDTHH:mm" in local time, not an ISO string. */
-function toLocalInput(date: Date | null): string {
-  if (!date) return "";
-  const d = new Date(date);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
-    d.getHours(),
-  )}:${pad(d.getMinutes())}`;
-}
-
 export function ExamEditorClient({
   exam,
   banks = [],
@@ -156,6 +154,11 @@ export function ExamEditorClient({
   const [saving, setSaving] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const [resending, setResending] = useState(false);
+  const [rescheduling, setRescheduling] = useState(false);
+  // A published exam can be moved, but not once marking has begun.
+  const canReschedule = ["SCHEDULED", "LIVE", "CLOSED"].includes(exam.status);
+  const scheduleEditable = isDraft || canReschedule;
+  const examTimezone = exam.timezone || DEFAULT_EXAM_TIMEZONE;
   const [problems, setProblems] = useState<
     { field: string; message: string }[] | null
   >(null);
@@ -164,8 +167,10 @@ export function ExamEditorClient({
     title: exam.title,
     description: exam.description ?? "",
     instructions: exam.instructions ?? "",
-    opensAt: toLocalInput(exam.opensAt),
-    closesAt: toLocalInput(exam.closesAt),
+    // Shown and typed in the exam's timezone, whatever the laptop is set to.
+    timezone: examTimezone,
+    opensAt: toZonedInput(exam.opensAt, examTimezone),
+    closesAt: toZonedInput(exam.closesAt, examTimezone),
     durationMinutes: exam.durationMinutes ?? 60,
     maxAttempts: exam.maxAttempts,
     passingScore: exam.passingScore,
@@ -203,8 +208,13 @@ export function ExamEditorClient({
 
     // The server refuses these after publish; don't even send them.
     if (isDraft) {
-      payload.opensAt = form.opensAt ? new Date(form.opensAt) : null;
-      payload.closesAt = form.closesAt ? new Date(form.closesAt) : null;
+      payload.opensAt = form.opensAt
+        ? fromZonedInput(form.opensAt, form.timezone)?.toISOString() ?? null
+        : null;
+      payload.closesAt = form.closesAt
+        ? fromZonedInput(form.closesAt, form.timezone)?.toISOString() ?? null
+        : null;
+      payload.timezone = form.timezone;
       payload.durationMinutes = form.durationMinutes;
       payload.maxAttempts = form.maxAttempts;
     }
@@ -215,6 +225,59 @@ export function ExamEditorClient({
     else toast.success("Saved");
 
     setSaving(false);
+    router.refresh();
+  };
+
+  const scheduleChanged =
+    form.timezone !== examTimezone ||
+    form.opensAt !== toZonedInput(exam.opensAt, examTimezone) ||
+    form.closesAt !== toZonedInput(exam.closesAt, examTimezone) ||
+    form.durationMinutes !== (exam.durationMinutes ?? 60);
+
+  const handleReschedule = async () => {
+    const opensAt = fromZonedInput(form.opensAt, form.timezone);
+    const closesAt = fromZonedInput(form.closesAt, form.timezone);
+    if (!opensAt || !closesAt) {
+      toast.error("Set both the opening and closing time");
+      return;
+    }
+
+    const confirmed = window.confirm(
+      `Move this exam to open ${form.opensAt.replace("T", " at ")} (${timezoneLabel(
+        form.timezone,
+      )}) and email every candidate the new time?`,
+    );
+    if (!confirmed) return;
+
+    setRescheduling(true);
+    const result = await rescheduleExam(exam.id, {
+      opensAt: opensAt.toISOString(),
+      closesAt: closesAt.toISOString(),
+      durationMinutes: form.durationMinutes,
+      timezone: form.timezone,
+    });
+    setRescheduling(false);
+
+    if ("error" in result && result.error) {
+      toast.error(result.error);
+      return;
+    }
+
+    const report = "notified" in result ? result.notified : null;
+    if (!report) {
+      toast.success("Schedule updated");
+    } else if (report.emailsFailed > 0) {
+      toast.warning(
+        `Rescheduled. ${report.sent} student${report.sent === 1 ? " was" : "s were"} told in the app, but ${report.emailsFailed} email${
+          report.emailsFailed === 1 ? "" : "s"
+        } did not send${report.emailError ? `: ${report.emailError}` : ""}.`,
+        { duration: 12_000 },
+      );
+    } else {
+      toast.success(
+        `Rescheduled. ${report.emailsSent} student${report.emailsSent === 1 ? "" : "s"} emailed the new time.`,
+      );
+    }
     router.refresh();
   };
 
@@ -485,12 +548,38 @@ export function ExamEditorClient({
               <CardTitle className="text-base">Schedule</CardTitle>
             </CardHeader>
             <CardContent className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-1.5 sm:col-span-2">
+                <Label>Timezone</Label>
+                <Select
+                  value={form.timezone}
+                  disabled={!scheduleEditable}
+                  onValueChange={(timezone) => setForm({ ...form, timezone })}>
+                  <SelectTrigger className="sm:max-w-sm">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {!EXAM_TIMEZONES.some((z) => z.value === form.timezone) && (
+                      <SelectItem value={form.timezone}>{form.timezone}</SelectItem>
+                    )}
+                    {EXAM_TIMEZONES.map((z) => (
+                      <SelectItem key={z.value} value={z.value}>
+                        {z.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-gray-400">
+                  The times below are in {timezoneLabel(form.timezone)}, whatever your
+                  computer is set to. Students see the time converted to their own
+                  clock, and emails name this timezone.
+                </p>
+              </div>
               <div className="space-y-1.5">
                 <Label>Opens</Label>
                 <Input
                   type="datetime-local"
                   value={form.opensAt}
-                  disabled={!isDraft}
+                  disabled={!scheduleEditable}
                   onChange={(e) =>
                     setForm({ ...form, opensAt: e.target.value })
                   }
@@ -501,7 +590,7 @@ export function ExamEditorClient({
                 <Input
                   type="datetime-local"
                   value={form.closesAt}
-                  disabled={!isDraft}
+                  disabled={!scheduleEditable}
                   onChange={(e) =>
                     setForm({ ...form, closesAt: e.target.value })
                   }
@@ -513,7 +602,7 @@ export function ExamEditorClient({
                   type="number"
                   min={1}
                   value={form.durationMinutes}
-                  disabled={!isDraft}
+                  disabled={!scheduleEditable}
                   onChange={(e) =>
                     setForm({
                       ...form,
@@ -525,7 +614,7 @@ export function ExamEditorClient({
                   opensAt={form.opensAt}
                   closesAt={form.closesAt}
                   durationMinutes={form.durationMinutes}
-                  editable={isDraft}
+                  editable={scheduleEditable}
                   onExtendWindow={(closes) => setForm({ ...form, closesAt: closes })}
                 />
               </div>
@@ -541,6 +630,28 @@ export function ExamEditorClient({
                   }
                 />
               </div>
+              {!isDraft && canReschedule && (
+                <div className="flex flex-col gap-2 rounded-lg border border-dashed p-3 sm:col-span-2 sm:flex-row sm:items-center sm:justify-between">
+                  <p className="text-xs text-gray-400">
+                    This exam is published. Change the time above, then reschedule:
+                    every candidate gets an email and an in-app notice with the new
+                    time, and a fresh reminder before it opens.
+                  </p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="shrink-0"
+                    disabled={!scheduleChanged || rescheduling}
+                    onClick={handleReschedule}>
+                    {rescheduling ? (
+                      <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                    ) : (
+                      <CalendarClock className="mr-1.5 size-3.5" />
+                    )}
+                    Reschedule and notify students
+                  </Button>
+                </div>
+              )}
             </CardContent>
           </Card>
 

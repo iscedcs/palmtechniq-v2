@@ -21,6 +21,7 @@ import {
 
 export type ExamEmailVariant =
   | "SCHEDULED"
+  | "RESCHEDULED"
   | "REMINDER"
   | "RESULTS"
   | "RETRY_GRANTED";
@@ -51,6 +52,11 @@ const COPY: Record<
   SCHEDULED: {
     preview: (t) => `You have an exam scheduled: ${t}`,
     heading: "You have an exam scheduled",
+    cta: "View exam details",
+  },
+  RESCHEDULED: {
+    preview: (t) => `New time for your exam: ${t}`,
+    heading: "Your exam has a new time",
     cta: "View exam details",
   },
   REMINDER: {
@@ -122,6 +128,13 @@ const ExamNotification = ({
                 <Text className="text-center md:text-left">
                   Your tutor has scheduled <b>{examTitle}</b>. The details are below —
                   make a note of when it opens, because the window closes on time.
+                </Text>
+              )}
+
+              {variant === "RESCHEDULED" && (
+                <Text className="text-center md:text-left">
+                  Your tutor has changed the time of <b>{examTitle}</b>. Please use the
+                  new time below, which replaces the one you were sent before.
                 </Text>
               )}
 
