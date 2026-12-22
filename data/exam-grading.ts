@@ -2,6 +2,7 @@
 
 import { auth } from "@/auth";
 import { db } from "@/lib/db";
+import { buildActivity, type ActivitySummary } from "@/lib/exam/activity";
 import { AUTO_GRADED_TYPES } from "@/lib/exam/grading";
 import type { PrismaClient } from "@prisma/client";
 
@@ -100,6 +101,8 @@ export type ExamResultRow = {
   overridden: boolean;
   certificateId: string | null;
   submittedAt: Date | null;
+  /** How the paper was sat, for review before release. */
+  activity: ActivitySummary;
 };
 
 export async function getExamResults(examId: string): Promise<ExamResultRow[]> {
@@ -109,7 +112,16 @@ export async function getExamResults(examId: string): Promise<ExamResultRow[]> {
     where: { examId },
     include: {
       user: { select: { name: true, email: true } },
-      attempt: { select: { submittedAt: true } },
+      attempt: {
+        select: {
+          submittedAt: true,
+          expiresAt: true,
+          status: true,
+          events: {
+            select: { id: true, type: true, severity: true, metadata: true, createdAt: true },
+          },
+        },
+      },
     },
     orderBy: { percentage: "desc" },
   });
@@ -127,6 +139,10 @@ export async function getExamResults(examId: string): Promise<ExamResultRow[]> {
     overridden: !!g.overriddenAt,
     certificateId: g.certificateId,
     submittedAt: g.attempt.submittedAt,
+    activity: buildActivity(g.attempt.events, {
+      endedAt: g.attempt.submittedAt ?? g.attempt.expiresAt,
+      live: g.attempt.status === "IN_PROGRESS",
+    }).summary,
   }));
 }
 

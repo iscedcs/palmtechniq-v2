@@ -19,7 +19,7 @@ import { cn } from "@/lib/utils";
 import { ExamRichText } from "@/components/shared/exam-rich-text";
 import { Bookmark, ChevronDown, FileText, Loader2, WifiOff } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { toast } from "sonner";
 import { isAnswered, QuestionField } from "./question-field";
 import { useExamAutosave } from "./use-exam-autosave";
@@ -202,25 +202,148 @@ export function ExamRunnerClient({
   }, [expiryMs, doSubmit]);
 
   // ── Integrity signals ──
-  // Reported, never enforced. Leaving the tab does not end the exam.
+  // Reported, never enforced. Leaving the tab does not end the exam. Durations
+  // are worked out on the server from event times; nothing here is trusted for
+  // them, so the extra details below are only context for the tutor.
   useEffect(() => {
-    const onVisibility = () => {
+    const IDLE_AFTER_MS = 60_000;
+    let lastActivity = Date.now();
+    let idleSince: number | null = null;
+
+    const endIdle = () => {
+      if (idleSince === null) return;
       void recordExamEvent({
         attemptId,
-        type: document.hidden ? "FOCUS_LOST" : "FOCUS_REGAINED",
+        type: "IDLE_ENDED",
+        metadata: { idleMs: Date.now() - idleSince },
       });
-    };
-    const onPaste = () => {
-      void recordExamEvent({ attemptId, type: "PASTE" });
+      idleSince = null;
     };
 
+    const onActivity = () => {
+      lastActivity = Date.now();
+      endIdle();
+    };
+
+    // Checked every few seconds rather than with a timer per keystroke.
+    const idleCheck = setInterval(() => {
+      if (document.hidden || idleSince !== null) return;
+      const quietFor = Date.now() - lastActivity;
+      if (quietFor >= IDLE_AFTER_MS) {
+        idleSince = lastActivity;
+        void recordExamEvent({
+          attemptId,
+          type: "IDLE_STARTED",
+          metadata: { inactiveForMs: quietFor },
+        });
+      }
+    }, 5_000);
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        // Time off the page is counted as time away, not as idle.
+        endIdle();
+        void recordExamEvent({ attemptId, type: "FOCUS_LOST" });
+      } else {
+        lastActivity = Date.now();
+        void recordExamEvent({ attemptId, type: "FOCUS_REGAINED" });
+      }
+    };
+
+    const onPaste = (event: ClipboardEvent) => {
+      const text = event.clipboardData?.getData("text") ?? "";
+      const card = (event.target as HTMLElement | null)?.closest?.("[id^='q-']");
+      void recordExamEvent({
+        attemptId,
+        type: "PASTE",
+        metadata: {
+          chars: text.length,
+          questionId: card ? card.id.slice(2) : null,
+        },
+      });
+    };
+
+    const activityEvents = [
+      "keydown",
+      "pointerdown",
+      "pointermove",
+      "wheel",
+      "scroll",
+      "touchstart",
+      "input",
+    ] as const;
+    for (const type of activityEvents) {
+      window.addEventListener(type, onActivity, { passive: true, capture: true });
+    }
     document.addEventListener("visibilitychange", onVisibility);
     document.addEventListener("paste", onPaste);
     return () => {
+      clearInterval(idleCheck);
+      for (const type of activityEvents) {
+        window.removeEventListener(type, onActivity, { capture: true });
+      }
       document.removeEventListener("visibilitychange", onVisibility);
       document.removeEventListener("paste", onPaste);
     };
   }, [attemptId]);
+
+  // ── Sticky layout ──
+  // The site menu is fixed and changes height (it wraps on narrower screens),
+  // so measure it and the exam header instead of guessing, and feed both to CSS.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const headerRef = useRef<HTMLDivElement>(null);
+  const [offsets, setOffsets] = useState({ nav: 80, head: 80 });
+  useEffect(() => {
+    /**
+     * How far down the screen is covered by fixed bars (announcement banner,
+     * site menu). Walks down the middle of the screen until it finds a point
+     * that no fixed element outside the exam covers.
+     */
+    const coveredHeight = () => {
+      const x = Math.round(window.innerWidth / 2);
+      for (let y = 0; y < 320; y += 4) {
+        const covered = document.elementsFromPoint(x, y).some((el) => {
+          if (rootRef.current?.contains(el)) return false;
+          for (let node: Element | null = el; node && node !== document.body; node = node.parentElement) {
+            if (getComputedStyle(node).position === "fixed") return true;
+          }
+          return false;
+        });
+        if (!covered) return y;
+      }
+      return 320;
+    };
+
+    let frame = 0;
+    const measure = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const nav = coveredHeight();
+        const head = Math.round(headerRef.current?.getBoundingClientRect().height ?? 80);
+        setOffsets((prev) => (prev.nav === nav && prev.head === head ? prev : { nav, head }));
+      });
+    };
+
+    measure();
+    const observer = new ResizeObserver(measure);
+    if (headerRef.current) observer.observe(headerRef.current);
+    window.addEventListener("resize", measure);
+    // A banner can hide itself on scroll, changing what covers the top.
+    window.addEventListener("scroll", measure, { passive: true });
+    // The menu slides in on first load; measure again once it has settled.
+    const settle = setTimeout(measure, 700);
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+      window.removeEventListener("scroll", measure);
+      clearTimeout(settle);
+    };
+  }, []);
+  const stickyVars = {
+    "--exam-nav": `${offsets.nav}px`,
+    "--exam-head": `${offsets.head}px`,
+  } as CSSProperties;
 
   const setAnswer = useCallback(
     (questionId: string, answer: unknown) => {
@@ -286,7 +409,9 @@ export function ExamRunnerClient({
   const renderCard = (question: RunnerQuestion) => {
     const position = positionOf.get(question.id) ?? 0;
     return (
-      <Card id={`q-${question.id}`} className="scroll-mt-40">
+      <Card
+        id={`q-${question.id}`}
+        className="scroll-mt-[calc(var(--exam-nav)+var(--exam-head)+1rem)]">
         <CardContent className="space-y-4 p-5">
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0 flex-1 space-y-2">
@@ -358,10 +483,19 @@ export function ExamRunnerClient({
             : "No changes yet";
 
   return (
-    <div className={cn("mx-auto px-4 pt-20", hasPassages ? "max-w-7xl" : "max-w-5xl")}>
-      {/* Header: title, progress, clock */}
-      <div className="sticky top-0 z-20 -mx-4 mb-6 border-b bg-background/95 px-4 py-3 backdrop-blur">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+    <div
+      ref={rootRef}
+      style={stickyVars}
+      className={cn(
+        "mx-auto px-4 pt-[calc(var(--exam-nav)+0.5rem)]",
+        hasPassages ? "max-w-7xl" : "max-w-5xl",
+      )}>
+      {/* Header: title, progress, clock. Pinned just under the site menu so the
+          timer and the monitoring light never scroll out of sight. */}
+      <div
+        ref={headerRef}
+        className="sticky top-[var(--exam-nav)] z-40 -mx-4 mb-6 border-b bg-background/95 px-4 py-3 backdrop-blur">
+        <div className="flex items-center justify-between gap-3">
           <div className="min-w-0">
             <h1 className="truncate text-lg font-semibold">{examTitle}</h1>
             <p className="text-xs text-gray-400">
@@ -385,13 +519,13 @@ export function ExamRunnerClient({
           <MonitoredIndicator />
           <div
             className={cn(
-              "rounded-lg border px-4 py-2 text-center tabular-nums",
+              "shrink-0 rounded-lg border px-3 py-1.5 text-center tabular-nums sm:px-4 sm:py-2",
               isUrgent
                 ? "border-destructive/40 bg-destructive/10 text-destructive"
                 : "bg-white/5",
             )}
             aria-live="polite">
-            <div className="text-xl font-semibold">
+            <div className="text-lg font-semibold sm:text-xl">
               {formatRemaining(remaining)}
             </div>
             <div className="text-[10px] uppercase tracking-wide text-gray-400">
@@ -481,13 +615,13 @@ export function ExamRunnerClient({
         </div>
 
         {/* Navigator */}
-        <aside className="lg:sticky lg:top-32 lg:self-start">
+        <aside className="lg:sticky lg:top-[calc(var(--exam-nav)+var(--exam-head)+1rem)] lg:self-start">
           <Card>
             <CardContent className="p-4">
               <p className="mb-3 text-xs font-medium uppercase tracking-wide text-gray-400">
                 Questions
               </p>
-              <div className="max-h-[50vh] space-y-3 overflow-y-auto pr-1 lg:max-h-[calc(100vh-22rem)]">
+              <div className="max-h-[50vh] space-y-3 overflow-y-auto pr-1 lg:max-h-[calc(100vh-var(--exam-nav)-var(--exam-head)-14rem)]">
                 {navGroups.map((group) => (
                   <div key={group.id}>
                     {navGroups.length > 1 && (
@@ -646,7 +780,7 @@ function PassagePanel({
   const [open, setOpen] = useState(true);
 
   return (
-    <aside className="lg:sticky lg:top-36 lg:self-start">
+    <aside className="lg:sticky lg:top-[calc(var(--exam-nav)+var(--exam-head)+1rem)] lg:self-start">
       <div className="overflow-hidden rounded-xl border border-primary/30 bg-primary/[0.04]">
         <div className="flex items-start justify-between gap-3 border-b border-primary/20 px-4 py-3">
           <div className="min-w-0">
@@ -669,7 +803,7 @@ function PassagePanel({
         </div>
         <div
           className={cn(
-            "px-4 py-3 text-sm leading-relaxed lg:block lg:max-h-[calc(100vh-14rem)] lg:overflow-y-auto",
+            "px-4 py-3 text-sm leading-relaxed lg:block lg:max-h-[calc(100vh-var(--exam-nav)-var(--exam-head)-6rem)] lg:overflow-y-auto",
             open ? "block" : "hidden",
           )}>
           <ExamRichText>{body}</ExamRichText>

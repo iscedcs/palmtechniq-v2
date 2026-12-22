@@ -2418,6 +2418,10 @@ enum ExamEventType {
   TIME_ANOMALY
   EXTRA_TIME_GRANTED
   FORCE_SUBMITTED
+  // No keyboard, mouse, touch or scroll on the exam page for a while, with the
+  // page still open. Paired so the length of each quiet spell can be shown.
+  IDLE_STARTED
+  IDLE_ENDED
 }
 
 // Severity is a hint for sorting the tutor's review queue. It is never a verdict
