@@ -25,6 +25,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
+import { ActivityBadge, AttemptActivityDialog } from "./attempt-activity-dialog";
 
 type ItemStat = {
   id: string;
@@ -82,6 +83,11 @@ export function ExamGradingClient({
     }
     return Array.from(map.values());
   }, [queue]);
+
+  const [activityFor, setActivityFor] = useState<string | null>(null);
+  const flaggedCount = results.filter(
+    (r) => r.status !== "RELEASED" && r.activity.level === "high",
+  ).length;
 
   const pendingCount = results.filter((r) => r.status === "PENDING_MANUAL").length;
   const readyCount = results.filter((r) => r.status === "GRADED").length;
@@ -349,6 +355,13 @@ export function ExamGradingClient({
                     isCourseScoped &&
                     " Passing students will be issued a certificate."}
                 </p>
+                {flaggedCount > 0 && (
+                  <p className="mt-1 text-sm text-amber-500">
+                    {flaggedCount} unreleased result{flaggedCount === 1 ? " has" : "s have"}{" "}
+                    activity worth a look before you release. Click the red activity
+                    badge below to review it.
+                  </p>
+                )}
               </div>
               <Button onClick={handleRelease} disabled={releasing || readyCount === 0}>
                 {releasing ? (
@@ -397,6 +410,12 @@ export function ExamGradingClient({
                           )}
                         </div>
                         <p className="text-xs text-gray-400">{row.candidateEmail}</p>
+                        <div className="mt-1.5">
+                          <ActivityBadge
+                            summary={row.activity}
+                            onClick={() => setActivityFor(row.attemptId)}
+                          />
+                        </div>
                       </div>
 
                       <div className="flex items-center gap-4">
@@ -470,6 +489,11 @@ export function ExamGradingClient({
           </Card>
         </TabsContent>
       </Tabs>
+
+      <AttemptActivityDialog
+        attemptId={activityFor}
+        onClose={() => setActivityFor(null)}
+      />
 
       {/* Override dialog */}
       <Dialog open={!!overriding} onOpenChange={(open) => !open && setOverriding(null)}>

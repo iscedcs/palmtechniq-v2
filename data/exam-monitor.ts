@@ -2,6 +2,11 @@
 
 import { auth } from "@/auth";
 import { db } from "@/lib/db";
+import {
+  buildActivity,
+  type ActivityEntry,
+  type ActivitySummary,
+} from "@/lib/exam/activity";
 import { effectiveWindow } from "@/lib/exam/attempt";
 import { ExamAttemptStatus, ExamEventType, type PrismaClient } from "@prisma/client";
 
@@ -76,6 +81,8 @@ export type MonitorRow = {
     /** Per-type counts, most frequent first, already worded for display. */
     breakdown: { type: string; count: number; label: string }[];
   };
+  /** Time away, idle time and pastes, worked out from the event log. */
+  activity: ActivitySummary | null;
 };
 
 export type MonitorSnapshot = {
@@ -86,6 +93,7 @@ export type MonitorSnapshot = {
   opensAt: Date | null;
   closesAt: Date | null;
   durationMinutes: number | null;
+  timezone: string;
   counts: {
     total: number;
     notStarted: number;
@@ -122,7 +130,9 @@ export async function getExamMonitor(examId: string): Promise<MonitorSnapshot | 
             orderBy: { attemptNumber: "desc" },
             include: {
               _count: { select: { responses: true } },
-              events: { select: { severity: true, type: true } },
+              events: {
+                select: { id: true, severity: true, type: true, metadata: true, createdAt: true },
+              },
             },
           },
         },
@@ -170,6 +180,14 @@ export async function getExamMonitor(examId: string): Promise<MonitorSnapshot | 
       answered: latest?._count.responses ?? 0,
       totalQuestions: latest?.questionOrder.length ?? 0,
       extraTimeMinutes: candidate.extraTimeMinutes,
+      activity: latest
+        ? buildActivity(allEvents, {
+            endedAt:
+              latest.submittedAt ??
+              (latest.status === ExamAttemptStatus.IN_PROGRESS ? serverTime : latest.expiresAt),
+            live: latest.status === ExamAttemptStatus.IN_PROGRESS,
+          }).summary
+        : null,
       flags: {
         total: events.length,
         warning: events.filter((e) => e.severity === "WARNING").length,
@@ -193,6 +211,7 @@ export async function getExamMonitor(examId: string): Promise<MonitorSnapshot | 
     opensAt: window.opensAt,
     closesAt: window.closesAt,
     durationMinutes: exam.durationMinutes,
+    timezone: exam.timezone,
     counts: {
       total: active.length,
       notStarted: active.filter((r) => !r.attemptId).length,
@@ -209,31 +228,73 @@ export async function getExamMonitor(examId: string): Promise<MonitorSnapshot | 
   };
 }
 
-/** The integrity log for one attempt, for the drill-down. */
-export async function getAttemptEvents(attemptId: string) {
+export type AttemptActivity = {
+  attemptId: string;
+  attemptNumber: number;
+  candidateName: string;
+  candidateEmail: string;
+  examTitle: string;
+  timezone: string;
+  status: string;
+  startedAt: Date;
+  submittedAt: Date | null;
+  live: boolean;
+  summary: ActivitySummary;
+  timeline: ActivityEntry[];
+};
+
+/**
+ * The full activity report for one attempt: live or long finished. This is what
+ * a tutor reviews before releasing a result, and what they can show the student.
+ */
+export async function getAttemptActivity(attemptId: string): Promise<AttemptActivity | null> {
   const session = await auth();
-  if (!session?.user?.id) return [];
+  if (!session?.user?.id) return null;
 
   const attempt = await prisma.examAttempt.findUnique({
     where: { id: attemptId },
-    select: { exam: { select: { tutor: { select: { userId: true } } } } },
-  });
-  if (!attempt) return [];
-
-  const isAdmin = session.user.role === "ADMIN" || session.user.role === "SUPERIOR";
-  if (!isAdmin && attempt.exam.tutor.userId !== session.user.id) return [];
-
-  return prisma.examEvent.findMany({
-    where: { attemptId },
-    orderBy: { createdAt: "desc" },
-    take: 200,
     select: {
       id: true,
-      type: true,
-      severity: true,
-      metadata: true,
-      ipAddress: true,
-      createdAt: true,
+      attemptNumber: true,
+      status: true,
+      startedAt: true,
+      submittedAt: true,
+      expiresAt: true,
+      questionOrder: true,
+      user: { select: { name: true, email: true } },
+      exam: {
+        select: { title: true, timezone: true, tutor: { select: { userId: true } } },
+      },
+      events: {
+        orderBy: { createdAt: "asc" },
+        select: { id: true, type: true, severity: true, metadata: true, createdAt: true },
+      },
     },
   });
+  if (!attempt) return null;
+
+  const isAdmin = session.user.role === "ADMIN" || session.user.role === "SUPERIOR";
+  if (!isAdmin && attempt.exam.tutor.userId !== session.user.id) return null;
+
+  const live = attempt.status === ExamAttemptStatus.IN_PROGRESS;
+  const { summary, timeline } = buildActivity(attempt.events, {
+    endedAt: attempt.submittedAt ?? (live ? new Date() : attempt.expiresAt),
+    live,
+    questionNumbers: new Map(attempt.questionOrder.map((id, i) => [id, i + 1])),
+  });
+
+  return {
+    attemptId: attempt.id,
+    attemptNumber: attempt.attemptNumber,
+    candidateName: attempt.user.name,
+    candidateEmail: attempt.user.email,
+    examTitle: attempt.exam.title,
+    timezone: attempt.exam.timezone,
+    status: attempt.status,
+    startedAt: attempt.startedAt,
+    submittedAt: attempt.submittedAt,
+    live,
+    summary,
+    timeline,
+  };
 }

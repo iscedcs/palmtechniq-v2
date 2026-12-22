@@ -41,4 +41,8 @@ overrides:
   socket.io-parser: ">=4.2.6"
   tar: ">=7.5.19"
   undici: ">=6.27.0"
+  # Remote code execution via the __vite-browser-external module
+  # (CVE-2026-140097). Dev-only (vitest, Sanity CLI). Bounded to v7: Sanity 4
+  # and vite-tsconfig-paths 5 are built against it.
+  vite: ">=7.3.8 <8"
   ws: ">=8.21.0"
